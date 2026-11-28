@@ -701,7 +701,9 @@ impl EditorData {
         data.reveal_cursor_in_folds();
         let editor = data.clone();
         cx.create_effect(move |previous| {
-            let doc = editor.doc();
+            // Track document identity as well as its syntax. Preview-tab reuse
+            // swaps the document without changing this EditorData instance.
+            let doc = editor.doc_signal().get();
             let context_rev = doc.syntax.with(|s| {
                 (
                     s.php_context_rev,
@@ -8281,5 +8283,46 @@ mod completion_ui_thread_guards {
         assert!(!body.contains("project_profile::detect("));
         assert!(!body.contains("std::fs::"));
         assert!(body.contains("let project = &syntax.project;"));
+    }
+}
+
+#[cfg(test)]
+mod php_preview_context_subscription_tests {
+    use floem::reactive::{Scope, SignalGet, SignalUpdate};
+    use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn preview_document_swap_rebinds_syntax_ready_subscription() {
+        let scope = Scope::new();
+        let old_syntax = scope.create_rw_signal(None::<u64>);
+        let new_syntax = scope.create_rw_signal(None::<u64>);
+        let active_document = scope.create_rw_signal(old_syntax);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let observed = seen.clone();
+        scope.create_effect(move |_| {
+            // Same dependency order as EditorData: document identity, then
+            // syntax. Reading identity untracked misses new_syntax below.
+            let syntax = active_document.get();
+            if let Some(revision) = syntax.get() {
+                observed.borrow_mut().push(revision);
+            }
+        });
+        old_syntax.set(Some(1));
+        active_document.set(new_syntax);
+        new_syntax.set(Some(11));
+        let before = seen.borrow().clone();
+        old_syntax.set(Some(2));
+        assert_eq!(*seen.borrow(), before, "old preview must be unsubscribed");
+        assert!(before.contains(&11), "new preview context must retrigger completion");
+        scope.dispose();
+    }
+
+    #[test]
+    fn editor_context_effect_tracks_preview_document_identity() {
+        let source = include_str!("editor.rs");
+        let effect = source.split("        cx.create_effect(move |previous| {")
+            .nth(1).unwrap().split("        data\n").next().unwrap();
+        assert!(effect.contains("let doc = editor.doc_signal().get();"));
+        assert!(!effect.contains("let doc = editor.doc();"));
     }
 }
