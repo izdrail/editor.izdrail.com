@@ -1720,10 +1720,6 @@ with (out / 'xvfb.log').open('w') as xlog, (out / 'editor.log').open('w') as log
             if not slot:
                 run('type', '--clearmodifiers', 'InvoiceDis'); time.sleep(2)
                 shot(capture + '-filtered')
-                # Separate diagnostic frame. This does not replace the required
-                # automatic-narrowing frame used by the assertion below.
-                run('key', 'ctrl+space'); time.sleep(2)
-                shot(capture + '-filtered-explicit')
             pixels = Image.open(out / (capture + ('-filtered.png' if not slot else '-popup.png')))
             ocr_image = out / (capture + '-ocr.png')
             pixels.crop((219, 76, 1300, 530)).resize((2162, 908)).save(ocr_image)
