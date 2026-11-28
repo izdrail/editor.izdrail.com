@@ -1744,7 +1744,9 @@ with (out / 'xvfb.log').open('w') as xlog, (out / 'editor.log').open('w') as log
             if fixture.read_text() != expected:
                 raise RuntimeError('Constructor source save mismatch: ' + capture)
             print('CONSTRUCTOR_IMPORT_PASS', capture, flush=True)
-            fixture.unlink()
+            # Keep accepted fixtures on disk until this disposable project is
+            # removed. Deleting an open file dispatches a watched-file close
+            # and can steal focus from the following case with save dialogs.
         # Already-imported and conflicting short names must not add a second
         # use or silently bind the constructor to the wrong class.
         for capture, existing, expected_type in [
@@ -1771,8 +1773,9 @@ with (out / 'xvfb.log').open('w') as xlog, (out / 'editor.log').open('w') as log
             if copied != prefix + expected_type or copied.count('use ') != 1:
                 (out / (capture + '-actual.txt')).write_text(copied)
                 raise RuntimeError('Constructor duplicate/conflicting import: ' + capture)
-            run('key', 'Escape')
-            fixture.unlink()
+            run('key', 'Escape', 'ctrl+s'); time.sleep(0.5)
+            if fixture.read_text() != prefix + expected_type:
+                raise RuntimeError('Constructor negative source save mismatch: ' + capture)
             print('CONSTRUCTOR_IMPORT_PASS', capture, flush=True)
         # Exact indexed method/comment byte targets, never a basename search.
         for capture, text, expected_source in [
