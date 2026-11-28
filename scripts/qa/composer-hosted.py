@@ -1660,7 +1660,30 @@ with (out / 'xvfb.log').open('w') as xlog, (out / 'editor.log').open('w') as log
         service_dir.mkdir(exist_ok=True)
         (service_dir / 'InvoiceDispatchService.php').write_text(
             '<?php\nnamespace Domain\\Services;\nclass InvoiceDispatchService {}\n')
-        time.sleep(3)
+        # Read the actual background index, never assume a fixed sleep means
+        # a newly created subtree has been observed by the recursive watcher.
+        manifest_ready = False
+        manifest_deadline = time.monotonic() + 20
+        while time.monotonic() < manifest_deadline:
+            for manifest_path in (home / '.local/share').glob('**/indexed-files-v1.json'):
+                try:
+                    manifest = json.loads(manifest_path.read_text())
+                except (OSError, ValueError):
+                    continue
+                if any(symbol.get('qualified') == 'Domain\\Services\\InvoiceDispatchService'
+                       for file in manifest.get('files', []) for symbol in file.get('symbols', [])):
+                    (out / 'constructor-index-manifest.log').write_text(json.dumps(manifest, indent=2))
+                    manifest_ready = True
+                    break
+            if manifest_ready:
+                break
+            time.sleep(0.2)
+        if not manifest_ready:
+            observed = []
+            for manifest_path in (home / '.local/share').glob('**/indexed-files-v1.json'):
+                observed.append(str(manifest_path) + '\n' + manifest_path.read_text())
+            (out / 'constructor-index-manifest.log').write_text('\n'.join(observed))
+            raise RuntimeError('Constructor fixture never reached background indexed-file manifest')
         constructor_cases = [
             ('54f-constructor-empty', '', 'InvoiceDispatchService'),
             ('54g-constructor-partial', 'InvoiceDis', 'InvoiceDispatchService'),
@@ -1690,6 +1713,10 @@ with (out / 'xvfb.log').open('w') as xlog, (out / 'editor.log').open('w') as log
             if not slot:
                 run('type', '--clearmodifiers', 'InvoiceDis'); time.sleep(2)
                 shot(capture + '-filtered')
+                # Separate diagnostic frame. This does not replace the required
+                # automatic-narrowing frame used by the assertion below.
+                run('key', 'ctrl+space'); time.sleep(2)
+                shot(capture + '-filtered-explicit')
             pixels = Image.open(out / (capture + ('-filtered.png' if not slot else '-popup.png')))
             ocr_image = out / (capture + '-ocr.png')
             pixels.crop((219, 76, 1300, 530)).resize((2162, 908)).save(ocr_image)

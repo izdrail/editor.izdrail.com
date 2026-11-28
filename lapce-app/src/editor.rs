@@ -4231,6 +4231,9 @@ impl EditorData {
                         }
                     }),
             );
+            if std::env::var_os("LAPCE_DEBUG_UI_TRACE").is_some() && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("54f-constructor-")) {
+                eprintln!("QA_CONSTRUCTOR_REQUEST rev={} syntax={:?} context={:?} input={:?}", doc.rev(), current, request.context, input);
+            }
             Some((
                 request,
                 crate::php_completion::trigger_session(&prefix, current),
@@ -4569,6 +4572,10 @@ impl EditorData {
             )| {
                 let mut request = request.clone();
                 request.workspace_root = canonical_root;
+                if std::env::var_os("LAPCE_DEBUG_UI_TRACE").is_some() && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("54f-constructor-")) {
+                    let (current_session, current_generation, status) = completion.with_untracked(|c| (c.request_id, c.native_generation, c.status));
+                    eprintln!("QA_CONSTRUCTOR_RESULT rev={} current_rev={} state={:?} rows={} session={} generation={} current_session={} current_generation={} status={:?}", rev, doc.rev(), state, symbols.len(), request_id, native_generation, current_session, current_generation, status);
+                }
                 if doc.rev() != rev {
                     return;
                 }
