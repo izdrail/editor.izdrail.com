@@ -1683,7 +1683,7 @@ with (out / 'xvfb.log').open('w') as xlog, (out / 'editor.log').open('w') as log
                 empty_ocr = out / (capture + '-empty-ocr.png')
                 empty_pixels.crop((219, 76, 1300, 530)).resize((2162, 908)).save(empty_ocr)
                 empty_rendered = subprocess.run(['tesseract', str(empty_ocr), 'stdout', '--psm', '11'], env=env, text=True, capture_output=True, check=True, timeout=20).stdout.lower()
-                if 'native php' not in empty_rendered or not any(name in empty_rendered for name in ['ledger', 'relay', 'scopeuser', 'nativefixture', 'invoicedispatchservice']):
+                if 'native php' not in empty_rendered or not any(name in empty_rendered for name in ['billing', 'cache', 'ledger', 'relay', 'scopeuser', 'nativefixture', 'invoicedispatchservice']):
                     raise RuntimeError('Empty constructor Ctrl+Space did not list project class: ' + capture)
             # On an empty slot, narrow the already-open popup rather than
             # relying on global alphabetical ordering of thousands of classes.

@@ -221,6 +221,7 @@ pub fn candidates(
                 Some(CursorContext::Implements) if s.kind != "interface" => {
                     return None;
                 }
+                Some(CursorContext::Type) if s.kind == "namespace" => return None,
                 Some(CursorContext::Import | CursorContext::Type)
                     if !matches!(
                         s.kind.as_str(),
@@ -539,7 +540,8 @@ pub fn query_filters(request: &Request) -> (Vec<String>, Option<bool>) {
     let kinds: &[&str] = match request.context {
         Some(New | Extends) => &["class"],
         Some(Implements) => &["interface"],
-        Some(Import | Type) => &["class", "interface", "trait", "enum", "namespace"],
+        Some(Import) => &["class", "interface", "trait", "enum", "namespace"],
+        Some(Type) => &["class", "interface", "trait", "enum"],
         Some(InstanceMember) => &["method", "property"],
         Some(StaticMember) => &["method", "property", "constant"],
         _ => &[
@@ -728,6 +730,15 @@ mod session_tests {
         assert!(rows.iter().all(|row| row.detail.as_deref().unwrap().contains(".php")));
     }
 
+    #[test]
+    fn parameter_type_query_does_not_crowd_popup_with_namespace_rows() {
+        let type_request = request("function __construct(", Some(CursorContext::Type), None);
+        assert!(!query_filters(&type_request).0.iter().any(|kind| kind == "namespace"));
+        assert!(candidates(&type_request, vec![symbol("App", "namespace", None, false)]).is_empty());
+        let import_request = request("use ", Some(CursorContext::Import), None);
+        assert!(query_filters(&import_request).0.iter().any(|kind| kind == "namespace"));
+        assert_eq!(candidates(&import_request, vec![symbol("App", "namespace", None, false)]).len(), 1);
+    }
     #[test]
     fn constructor_type_item_inserts_short_name_and_disjoint_utf16_use_edit() {
         let source = "<?php\nnamespace App\\Http\\Controllers;\n\nclass C {\n    function __construct(InvoiceDis";
