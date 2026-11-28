@@ -540,7 +540,10 @@ mod tests {
         let manifest_path = index_dir(&temp.path().join("cache"), &root).join("indexed-files-v1.json");
         let manifest_bytes = std::fs::metadata(&manifest_path).unwrap().len();
         let manifest: lapce_index::php::cache::IndexedFilesManifest = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
-        assert_eq!(manifest.files.len(), 2000);
+        // Composer manifests are also indexed as searchable files. Assert
+        // exact PHP fixture coverage, not a false all-file count of 2000.
+        assert_eq!(manifest.files.iter().filter(|file| file.path.extension().is_some_and(|ext| ext == "php")).count(), 2000);
+        assert_eq!(manifest.files.iter().flat_map(|file| &file.symbols).filter(|symbol| symbol.kind == lapce_index::php::scanner::Kind::Class).count(), 2000);
         let peak_rss = std::fs::read_to_string("/proc/self/status").ok().and_then(|status|status.lines().find(|line|line.starts_with("VmHWM:")).and_then(|line|line.split_whitespace().nth(1)).and_then(|value|value.parse::<u64>().ok())).unwrap_or(0);
         println!("manifest2000 bytes={manifest_bytes} files={} peak_rss_kib={peak_rss}", manifest.files.len());
         assert!(!manager.query("ChangedModel500", 10).1.is_empty());
