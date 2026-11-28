@@ -90,6 +90,10 @@ pub struct PhpIndexSymbol {
 #[serde(tag = "method", content = "params")]
 pub enum ProxyRequest {
     PhpCompletionQuery {
+        #[serde(default)]
+        preferred_namespace: Option<String>,
+        #[serde(default)]
+        preferred_imports: Vec<String>,
         token: String,
         kinds: Vec<String>,
         container: Option<String>,

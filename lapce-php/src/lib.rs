@@ -1,5 +1,7 @@
 //! Cached PHP structural context. Painting remains in gravity-lex/Lexilla.
+pub mod import;
 pub mod inference;
+pub mod type_slot;
 /// One ABI bridge, shared with lapce-index. No second native runtime.
 pub fn language(php_only: bool) -> tree_sitter::Language {
     let grammar = if php_only {
@@ -351,7 +353,7 @@ impl Document {
         // A bounded prefix, not a full buffer copy or parse for cursor movement.
         let start = self
             .text
-            .at_or_next_codepoint_boundary(offset.saturating_sub(256))
+            .at_or_next_codepoint_boundary(offset.saturating_sub(1024))
             .unwrap_or(offset);
         // Text fallbacks must not interpret keywords inside comments/strings.
         // Walk only nodes intersecting the bounded cursor window.
@@ -482,7 +484,9 @@ impl Document {
                 "use" => CursorContext::Import,
                 "extends" => CursorContext::Extends,
                 "implements" => CursorContext::Implements,
-                _ if type_position => CursorContext::Type,
+                _ if type_position || type_slot::type_slot(&prefix) => {
+                    CursorContext::Type
+                }
                 _ => CursorContext::Expression,
             }
         })
@@ -892,6 +896,15 @@ mod tests {
         for end in text.char_indices().map(|(at, _)| at).chain([text.len()]) {
             let _ = doc(&text[..end]);
         }
+    }
+    #[test]
+    fn constructor_parameter_slots_use_current_document_context() {
+        for tail in ["", "InvoiceDis", "private ", "private InvoiceDis", "?InvoiceDis", "string $name, ", "\n        string $name,\n        InvoiceDis"] {
+            let source = format!("<?php\nnamespace App;\nclass C {{\n    public function __construct({tail}");
+            assert_eq!(doc(&source).cursor_context(source.len()), Some(CursorContext::Type), "{tail:?}");
+        }
+        let source = "<?php class C { function run() { InvoiceDis";
+        assert_ne!(doc(source).cursor_context(source.len()), Some(CursorContext::Type));
     }
     #[test]
     fn cursor_contexts_include_incomplete_expressions() {

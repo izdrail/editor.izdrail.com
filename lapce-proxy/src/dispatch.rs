@@ -456,6 +456,8 @@ impl ProxyHandler for Dispatcher {
         use ProxyRequest::*;
         match rpc {
             PhpCompletionQuery {
+                preferred_namespace,
+                preferred_imports,
                 token,
                 kinds,
                 container,
@@ -468,7 +470,9 @@ impl ProxyHandler for Dispatcher {
                 std::thread::spawn(move || {
                     let (state, symbols) = index
                         .map(|index| {
-                            index.completion_query(
+                            index.completion_query_scoped(
+                                preferred_namespace.as_deref(),
+                                &preferred_imports,
                                 &token,
                                 &kinds,
                                 container.as_deref(),

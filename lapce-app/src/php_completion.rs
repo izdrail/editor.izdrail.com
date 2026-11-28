@@ -10,6 +10,14 @@ pub struct Request {
     pub namespace: bool,
     pub variables: Vec<String>,
     pub unsaved: Vec<PhpIndexSymbol>,
+    /// Immutable current revision, bounded by caller. Used only for safe import
+    /// planning, never project I/O or reparsing the workspace.
+    pub revision: Option<u64>,
+    pub import_context: Option<lapce_php::import::ImportContext>,
+    pub source: Option<std::sync::Arc<str>>,
+    pub workspace_root: Option<std::path::PathBuf>,
+    pub current_namespace: String,
+    pub imports: std::collections::BTreeMap<String, String>,
 }
 /// Only a bounded prefix is passed here. The current AST wins where available.
 pub fn request(
@@ -72,6 +80,12 @@ pub fn request(
         namespace: token.contains('\\'),
         variables: vec![],
         unsaved: vec![],
+        source: None,
+        workspace_root: None,
+        import_context: None,
+        revision: None,
+        current_namespace: String::new(),
+        imports: Default::default(),
     }
 }
 pub fn immediate(prefix: &str) -> bool {
@@ -147,6 +161,10 @@ pub fn candidates(
         .cloned()
         .collect::<Vec<_>>();
     symbols.extend(locals);
+    let local_class_names = symbols.iter().filter(|symbol| request.import_context.is_some() && class_position(request) && symbol.namespace.eq_ignore_ascii_case(&request.current_namespace)
+        && matches!(symbol.kind.as_str(), "class" | "interface" | "trait" | "enum"))
+        .map(|symbol| symbol.name.to_lowercase()).collect::<std::collections::BTreeSet<_>>();
+    let mut import_positions = std::collections::BTreeMap::new();
     symbols
         .into_iter()
         .filter_map(|s| {
@@ -225,24 +243,79 @@ pub fn candidates(
             };
             // Global declarations insert an absolute name, avoiding an accidental
             // reference to a same-named class in the current namespace.
-            let insert = if matches!(request.context, Some(CursorContext::Import)) {
+            let mut insert = if matches!(request.context, Some(CursorContext::Import)) {
                 s.qualified.clone()
             } else if member || s.kind == "namespace" {
                 name.clone()
             } else {
                 format!("\\{}", s.qualified)
             };
+            let mut additional_text_edits = None;
+            if class_position(request)
+                && matches!(s.kind.as_str(), "class" | "interface" | "trait" | "enum")
+                && !request.namespace
+                && !(local_class_names.contains(&s.name.to_lowercase()) && !s.namespace.eq_ignore_ascii_case(&request.current_namespace))
+            {
+                if let (Some(context), Some(source)) = (&request.import_context, &request.source) {
+                    let plan = context.plan(&s.qualified);
+                    insert = plan.insert_text;
+                    if let Some((offset, new_text)) = plan.edit {
+                        let position = *import_positions.entry(offset).or_insert_with(|| byte_position(source, offset));
+                        if let Some(position) = position {
+                            additional_text_edits = Some(vec![lsp_types::TextEdit {
+                                range: lsp_types::Range::new(position, position),
+                                new_text,
+                            }]);
+                        } else {
+                            insert = format!("\\{}", s.qualified);
+                        }
+                    }
+                }
+            }
             Some(CompletionItem {
                 label: name.clone(),
                 kind: Some(kind),
                 filter_text: Some(name),
                 insert_text: Some(insert),
-                detail: Some(format!("native PHP: {}", s.qualified)),
+                additional_text_edits,
+                data: request.revision.map(|revision| serde_json::json!({"native_php_revision": revision})),
+                sort_text: Some(format!("php:{}:{}", declaration_priority(request, &s), s.qualified)),
+                detail: Some(format!("native PHP: {} ({})", s.qualified, display_path(request, &s).display())),
                 ..Default::default()
             })
         })
         .collect()
 }
+fn byte_position(source: &str, offset: usize) -> Option<lsp_types::Position> {
+    let before = source.get(..offset)?;
+    let line = before.bytes().filter(|byte| *byte == b'\n').count();
+    let column = before.rsplit('\n').next()?.encode_utf16().count();
+    Some(lsp_types::Position::new(line.try_into().ok()?, column.try_into().ok()?))
+}
+
+pub fn class_position(request: &Request) -> bool {
+    matches!(request.context, Some(CursorContext::Type | CursorContext::New | CursorContext::Extends | CursorContext::Implements))
+}
+fn display_path<'a>(request: &Request, symbol: &'a PhpIndexSymbol) -> &'a std::path::Path {
+    request.workspace_root.as_deref().and_then(|root| symbol.path.strip_prefix(root).ok()).unwrap_or(&symbol.path)
+}
+/// Scope proximity is a tie-breaker after label match quality, never an
+/// excuse to hide an exact project match behind unrelated local declarations.
+fn declaration_priority(request: &Request, symbol: &PhpIndexSymbol) -> u8 {
+    if !class_position(request) { return 2; }
+    if request.imports.values().any(|qualified| qualified.eq_ignore_ascii_case(&symbol.qualified)) {
+        0
+    } else if symbol.namespace.eq_ignore_ascii_case(&request.current_namespace) {
+        1
+    } else if display_path(request, symbol).components().next().is_some_and(|part| part.as_os_str() == "vendor") {
+        3
+    } else { 2 }
+}
+pub fn proximity(item: &CompletionItem) -> u8 {
+    item.sort_text.as_deref().and_then(|sort| sort.strip_prefix("php:"))
+        .and_then(|sort| sort.split(':').next()).and_then(|rank| rank.parse().ok()).unwrap_or(2)
+}
+
 /// Bounded line-only lookup. False evidence/context must preserve normal F12.
 pub fn definition_member(
     laravel: bool,
@@ -295,7 +368,7 @@ pub fn hidden(label: &str, input: &str) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn symbol(
+    pub(super) fn symbol(
         name: &str,
         kind: &str,
         owner: Option<&str>,
@@ -611,6 +684,7 @@ pub fn trigger_session(prefix: &str, current: Option<bool>) -> bool {
 #[cfg(test)]
 mod session_tests {
     use super::*;
+    use super::tests::symbol;
     #[test]
     fn separate_statement_is_not_chain() {
         for prefix in [
@@ -632,4 +706,61 @@ mod session_tests {
         assert!(trigger_session("new ", Some(true)));
         assert!(!trigger_session("route('na", Some(false)));
     }
+    #[test]
+    fn declaration_proximity_is_scope_aware_without_hiding_vendor() {
+        let mut request = request("", Some(CursorContext::Type), None);
+        request.current_namespace = "App\\Services".into();
+        request.imports.insert("Clock".into(), "Vendor\\Clock".into());
+        let mut imported = symbol("Clock", "class", None, false);
+        imported.qualified = "Vendor\\Clock".into();
+        imported.namespace = "Vendor".into();
+        imported.path = "vendor/clock/Clock.php".into();
+        let mut same = symbol("Service", "class", None, false);
+        same.namespace = "App\\Services".into();
+        same.qualified = "App\\Services\\Service".into();
+        let mut project = symbol("Model", "class", None, false);
+        project.namespace = "App\\Models".into();
+        let mut vendor = symbol("Remote", "class", None, false);
+        vendor.namespace = "Vendor".into();
+        vendor.path = "vendor/remote/Remote.php".into();
+        let rows = candidates(&request, vec![imported, same, project, vendor]);
+        assert_eq!(rows.iter().map(proximity).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
+        assert!(rows.iter().all(|row| row.detail.as_deref().unwrap().contains(".php")));
+    }
+
+    #[test]
+    fn constructor_type_item_inserts_short_name_and_disjoint_utf16_use_edit() {
+        let source = "<?php\nnamespace App\\Http\\Controllers;\n\nclass C {\n    function __construct(InvoiceDis";
+        let mut req = request(source, Some(CursorContext::Type), None);
+        req.current_namespace = "App\\Http\\Controllers".into();
+        req.source = Some(std::sync::Arc::from(source));
+        req.import_context = Some(lapce_php::import::ImportContext::parse(source));
+        let mut service = symbol("InvoiceDispatchService", "class", None, false);
+        service.qualified = "Domain\\Services\\InvoiceDispatchService".into();
+        service.namespace = "Domain\\Services".into();
+        let rows = candidates(&req, vec![service]);
+        assert_eq!(rows[0].insert_text.as_deref(), Some("InvoiceDispatchService"));
+        let edits = rows[0].additional_text_edits.as_ref().unwrap();
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].range.start, lsp_types::Position::new(2, 0));
+        assert_eq!(edits[0].range.start, edits[0].range.end);
+        assert_eq!(edits[0].new_text, "\nuse Domain\\Services\\InvoiceDispatchService;\n");
+        assert_eq!(byte_position("<?php\n// 😀\n", "<?php\n// 😀".len()), Some(lsp_types::Position::new(1, 5)));
+        assert_eq!(byte_position("é", 1), None);
+    }
+    #[test]
+    fn constructor_import_collision_and_missing_source_remain_absolute() {
+        for source in [None, Some("<?php\nnamespace App;\nuse Other\\InvoiceDispatchService;\nclass C {function __construct(InvoiceDis")] {
+            let mut req = request("InvoiceDis", Some(CursorContext::Type), None);
+            req.source = source.map(std::sync::Arc::from);
+            req.import_context = source.map(lapce_php::import::ImportContext::parse);
+            let mut service = symbol("InvoiceDispatchService", "class", None, false);
+            service.qualified = "Domain\\Services\\InvoiceDispatchService".into();
+            service.namespace = "Domain\\Services".into();
+            let rows = candidates(&req, vec![service]);
+            assert_eq!(rows[0].insert_text.as_deref(), Some("\\Domain\\Services\\InvoiceDispatchService"));
+            assert!(rows[0].additional_text_edits.is_none());
+        }
+    }
+
 }

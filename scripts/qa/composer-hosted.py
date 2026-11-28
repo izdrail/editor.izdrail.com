@@ -1653,6 +1653,100 @@ with (out / 'xvfb.log').open('w') as xlog, (out / 'editor.log').open('w') as log
             run('key', 'Escape')
             if fixture.read_text() != text:
                 raise RuntimeError('Laravel completion changed source without acceptance')
+        # Constructor project-class acceptance. No PHP language server is
+        # installed in this profile. Distinct namespace/file proves project
+        # index lookup rather than a same-buffer declaration or bundled pack.
+        service_dir = project / 'domain/Services'
+        service_dir.mkdir(exist_ok=True)
+        (service_dir / 'InvoiceDispatchService.php').write_text(
+            '<?php\nnamespace Domain\\Services;\nclass InvoiceDispatchService {}\n')
+        time.sleep(3)
+        constructor_cases = [
+            ('54f-constructor-empty', '', 'InvoiceDispatchService'),
+            ('54g-constructor-partial', 'InvoiceDis', 'InvoiceDispatchService'),
+            ('54h-constructor-promoted', 'private InvoiceDis', 'private InvoiceDispatchService'),
+            ('54i-constructor-nullable', '?InvoiceDis', '?InvoiceDispatchService'),
+            ('54j-constructor-second', 'string $name, InvoiceDis', 'string $name, InvoiceDispatchService'),
+            ('54k-constructor-multiline', '\n        string $name,\n        InvoiceDis', '\n        string $name,\n        InvoiceDispatchService'),
+        ]
+        for capture, slot, replacement in constructor_cases:
+            prefix = '<?php\nnamespace App\\Http\\Controllers;\n\nclass ConstructorFixture {\n    public function __construct('
+            text = prefix + slot
+            fixture = project / (capture + '.php')
+            fixture.write_text(text)
+            run('key', 'Escape', 'ctrl+p'); time.sleep(0.6)
+            run('type', '--clearmodifiers', fixture.name); run('key', 'Return'); time.sleep(1.5)
+            run('key', 'ctrl+End', 'ctrl+space'); time.sleep(2)
+            shot(capture + '-popup')
+            if not slot:
+                empty_pixels = Image.open(out / (capture + '-popup.png'))
+                empty_ocr = out / (capture + '-empty-ocr.png')
+                empty_pixels.crop((219, 76, 1300, 530)).resize((2162, 908)).save(empty_ocr)
+                empty_rendered = subprocess.run(['tesseract', str(empty_ocr), 'stdout', '--psm', '11'], env=env, text=True, capture_output=True, check=True, timeout=20).stdout.lower()
+                if 'native php' not in empty_rendered or not any(name in empty_rendered for name in ['ledger', 'relay', 'scopeuser', 'nativefixture', 'invoicedispatchservice']):
+                    raise RuntimeError('Empty constructor Ctrl+Space did not list project class: ' + capture)
+            # On an empty slot, narrow the already-open popup rather than
+            # relying on global alphabetical ordering of thousands of classes.
+            if not slot:
+                run('type', '--clearmodifiers', 'InvoiceDis'); time.sleep(2)
+                shot(capture + '-filtered')
+            pixels = Image.open(out / (capture + ('-filtered.png' if not slot else '-popup.png')))
+            ocr_image = out / (capture + '-ocr.png')
+            pixels.crop((219, 76, 1300, 530)).resize((2162, 908)).save(ocr_image)
+            rendered = subprocess.run(['tesseract', str(ocr_image), 'stdout', '--psm', '11'], env=env, text=True, capture_output=True, check=True, timeout=20).stdout.lower()
+            if 'invoicedispatchservice' not in re.sub(r'\s+', '', rendered):
+                raise RuntimeError('Constructor project-class row absent: ' + capture)
+            run('key', 'Return'); time.sleep(1)
+            shot(capture + '-accepted')
+            expected = prefix.replace('\n\nclass', '\n\nuse Domain\\Services\\InvoiceDispatchService;\n\nclass') + replacement
+            sentinel = 'CONSTRUCTOR_CLIPBOARD_SENTINEL_' + capture
+            subprocess.run(['xclip', '-selection', 'clipboard'], input=sentinel, env=env, text=True, check=True, timeout=5)
+            copied = sentinel
+            for _ in range(12):
+                run('key', 'ctrl+a', 'ctrl+c'); time.sleep(0.15)
+                copied = subprocess.run(['xclip', '-selection', 'clipboard', '-o'], env=env, text=True, capture_output=True, check=True, timeout=5).stdout
+                if copied != sentinel:
+                    break
+            if copied.count('use Domain\\Services\\InvoiceDispatchService;') != 1:
+                raise RuntimeError('Constructor import missing or duplicated: ' + capture)
+            if copied != expected:
+                (out / (capture + '-actual.txt')).write_text(copied)
+                (out / (capture + '-expected.txt')).write_text(expected)
+                raise RuntimeError('Constructor acceptance did not insert exact short type + use: ' + capture)
+            run('key', 'Escape', 'ctrl+s'); time.sleep(0.5)
+            if fixture.read_text() != expected:
+                raise RuntimeError('Constructor source save mismatch: ' + capture)
+            print('CONSTRUCTOR_IMPORT_PASS', capture, flush=True)
+            fixture.unlink()
+        # Already-imported and conflicting short names must not add a second
+        # use or silently bind the constructor to the wrong class.
+        for capture, existing, expected_type in [
+            ('54l-constructor-imported', 'Domain\\Services\\InvoiceDispatchService', 'InvoiceDispatchService'),
+            ('54m-constructor-conflict', 'Other\\InvoiceDispatchService', '\\Domain\\Services\\InvoiceDispatchService'),
+        ]:
+            prefix = '<?php\nnamespace App\\Http\\Controllers;\n\nuse ' + existing + ';\n\nclass ConstructorFixture {\n    public function __construct('
+            fixture = project / (capture + '.php')
+            fixture.write_text(prefix + 'InvoiceDis')
+            run('key', 'Escape', 'ctrl+p'); time.sleep(0.6)
+            run('type', '--clearmodifiers', fixture.name); run('key', 'Return'); time.sleep(1.5)
+            run('key', 'ctrl+End', 'ctrl+space'); time.sleep(2)
+            shot(capture + '-popup')
+            run('key', 'Return'); time.sleep(1)
+            shot(capture + '-accepted')
+            sentinel = 'CONSTRUCTOR_NEGATIVE_SENTINEL_' + capture
+            subprocess.run(['xclip', '-selection', 'clipboard'], input=sentinel, env=env, text=True, check=True, timeout=5)
+            copied = sentinel
+            for _ in range(12):
+                run('key', 'ctrl+a', 'ctrl+c'); time.sleep(0.15)
+                copied = subprocess.run(['xclip', '-selection', 'clipboard', '-o'], env=env, text=True, capture_output=True, check=True, timeout=5).stdout
+                if copied != sentinel:
+                    break
+            if copied != prefix + expected_type or copied.count('use ') != 1:
+                (out / (capture + '-actual.txt')).write_text(copied)
+                raise RuntimeError('Constructor duplicate/conflicting import: ' + capture)
+            run('key', 'Escape')
+            fixture.unlink()
+            print('CONSTRUCTOR_IMPORT_PASS', capture, flush=True)
         # Exact indexed method/comment byte targets, never a basename search.
         for capture, text, expected_source in [
             ('54b-laravel-definition-target', '<?php\nuse Domain\\Ledger as Account;\nAccount::settled();\n', model_text),

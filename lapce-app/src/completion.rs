@@ -724,6 +724,7 @@ fn sort_php_items(
                 &i.item.label,
                 input,
             )),
+            crate::php_completion::proximity(&i.item),
             i.item.label.to_lowercase(),
         )
     });

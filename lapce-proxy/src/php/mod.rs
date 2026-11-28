@@ -226,6 +226,19 @@ impl Manager {
         allow_nonpublic: bool,
         limit: usize,
     ) -> (String, Vec<lapce_rpc::proxy::PhpIndexSymbol>) {
+        self.completion_query_scoped(None, &[], token, kinds, container, static_only, allow_nonpublic, limit)
+    }
+    pub fn completion_query_scoped(
+        &self,
+        preferred_namespace: Option<&str>,
+        preferred_imports: &[String],
+        token: &str,
+        kinds: &[String],
+        container: Option<&str>,
+        static_only: Option<bool>,
+        allow_nonpublic: bool,
+        limit: usize,
+    ) -> (String, Vec<lapce_rpc::proxy::PhpIndexSymbol>) {
         let mut owners = std::collections::BTreeSet::new();
         if let Some(container) = container {
             owners.insert(container.to_owned());
@@ -251,7 +264,7 @@ impl Manager {
                 }
             }
         }
-        self.query_filtered(token, limit, |s| {
+        self.query_filtered_scoped(token, limit, preferred_namespace, preferred_imports, |s| {
             let kind = format!("{:?}", s.kind).to_lowercase();
             (kinds.is_empty() || kinds.contains(&kind))
                 && match (container, s.container.as_deref()) {
@@ -276,8 +289,19 @@ impl Manager {
         limit: usize,
         accept: impl Fn(&lapce_index::php::scanner::Symbol) -> bool,
     ) -> (String, Vec<lapce_rpc::proxy::PhpIndexSymbol>) {
+        self.query_filtered_scoped(prefix, limit, None, &[], accept)
+    }
+    fn query_filtered_scoped(
+        &self,
+        prefix: &str,
+        limit: usize,
+        preferred_namespace: Option<&str>,
+        preferred_imports: &[String],
+        accept: impl Fn(&lapce_index::php::scanner::Symbol) -> bool,
+    ) -> (String, Vec<lapce_rpc::proxy::PhpIndexSymbol>) {
         let state = self.0.snapshot.lock().unwrap();
         let prefix = prefix.to_lowercase();
+        let preferred_imports_set = preferred_imports.iter().map(|name| name.to_lowercase()).collect::<std::collections::HashSet<_>>();
         let mut matches = state
             .files
             .iter()
@@ -302,6 +326,12 @@ impl Manager {
                 (
                     (
                         !lower.starts_with(&prefix),
+                        if !preferred_imports_set.is_empty() && preferred_imports_set.contains(&s.qualified.to_lowercase()) { 0u8 }
+                        else if preferred_namespace.is_some_and(|namespace| s.namespace.eq_ignore_ascii_case(namespace)) { 1 }
+                        else if preferred_namespace.is_some() || !preferred_imports.is_empty() { 2 }
+                        else { 0 },
+                        (preferred_namespace.is_some() || !preferred_imports.is_empty())
+                            && path.strip_prefix(&self.0.root).unwrap_or(path).components().next().is_some_and(|part| part.as_os_str() == "vendor"),
                         s.name.len(),
                         lower,
                         path,
@@ -507,6 +537,12 @@ mod tests {
         }
         let incremental_ms =
             reconcile_ms.unwrap_or_else(|| start.elapsed().as_secs_f64() * 1000.);
+        let manifest_path = index_dir(&temp.path().join("cache"), &root).join("indexed-files-v1.json");
+        let manifest_bytes = std::fs::metadata(&manifest_path).unwrap().len();
+        let manifest: lapce_index::php::cache::IndexedFilesManifest = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        assert_eq!(manifest.files.len(), 2000);
+        let peak_rss = std::fs::read_to_string("/proc/self/status").ok().and_then(|status|status.lines().find(|line|line.starts_with("VmHWM:")).and_then(|line|line.split_whitespace().nth(1)).and_then(|value|value.parse::<u64>().ok())).unwrap_or(0);
+        println!("manifest2000 bytes={manifest_bytes} files={} peak_rss_kib={peak_rss}", manifest.files.len());
         assert!(!manager.query("ChangedModel500", 10).1.is_empty());
         queries.sort_by(f64::total_cmp);
         let p95 = queries
@@ -760,4 +796,39 @@ mod tests {
         let two = Manager::start(root, cache);
         assert!(Arc::ptr_eq(&one.0, &two.0));
     }
+    #[test]
+    fn scoped_query_prefers_workspace_namespace_before_result_cap() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let manager = Manager::start(root.clone(), temp.path().join("cache"));
+        // Wait for opening worker so it cannot overwrite the deterministic
+        // synthetic snapshot while this query regression runs.
+        let started = std::time::Instant::now();
+        while !manager.0.snapshot.lock().unwrap().state.starts_with("ready:") {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        use lapce_index::php::scanner::{Kind, Symbol};
+        let symbol = |name: &str, namespace: &str| Symbol {
+            name: name.into(), qualified: format!("{namespace}\\{name}"),
+            kind: Kind::Class, namespace: namespace.into(), container: None,
+            visibility: None, is_static: false, alias: None, target: None,
+            attributes: vec![], related: vec![], byte: 0, end: 1, line: 0, column: 0,
+        };
+        manager.0.snapshot.lock().unwrap().files = BTreeMap::from([
+            (root.join("vendor/a.php"), FileSymbols { malformed:false, symbols:vec![symbol("A", "Vendor")] }),
+            (root.join("app/z.php"), FileSymbols { malformed:false, symbols:vec![symbol("LongWorkspaceClass", "App\\Services")] }),
+        ]);
+        let (_, rows) = manager.completion_query_scoped(Some("App\\Services"), &[], "", &["class".into()], None, None, false, 1);
+        assert_eq!(rows[0].qualified, "App\\Services\\LongWorkspaceClass");
+        // Exact/prefix evidence still beats proximity on nonempty input.
+        let (_, rows) = manager.completion_query_scoped(Some("App\\Services"), &[], "A", &["class".into()], None, None, false, 1);
+        assert_eq!(rows[0].qualified, "Vendor\\A");
+        let (_, imported) = manager.completion_query_scoped(Some("App\\Services"), &["Vendor\\A".into()], "", &["class".into()], None, None, false, 1);
+        assert_eq!(imported[0].qualified, "Vendor\\A");
+        let (_, default) = manager.completion_query("", &["class".into()], None, None, false, 1);
+        assert_eq!(default[0].qualified, "Vendor\\A");
+    }
+
 }

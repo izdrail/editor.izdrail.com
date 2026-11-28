@@ -131,3 +131,30 @@ Blade component tags. Dedicated Blade extraction remains pending.
 A PHP language-server toast is separate: its "0 PHP files" is that server's
 reported count, not this index's count. Never relabel one subsystem's count as
 another's or present this parser as a fix for the server's own indexing.
+
+## Portable PHP indexed-file manifest
+
+The PHP background Engine persists its existing canonical-path symbol sidecar
+and a version-1 `indexed-files-v1.json` inspection manifest beside it. This is
+not SQLite and adds no dependency or second parser. Each manifest entry contains
+a workspace-relative path, source hash, malformed flag, and symbol names, kinds
+and zero-based line/byte-column positions. `cache_sha256` binds the manifest to
+the exact durable `php-symbol-cache-v1.json` bytes, so inspection tools can reject
+mismatched generations rather than treating a stale list as current.
+
+Source changes reuse the existing ignore-aware, size/binary-bounded background
+reconciliation. Unchanged files reuse parsed symbols. Changed files replace
+symbols; deleted or renamed paths disappear on the next reconciliation. The
+manifest is atomically replaced after the symbol sidecar, and the existing
+cross-store pending marker covers the authoritative cache and Tantivy commit.
+A process crash between these commits forces a full reconciliation on reopen.
+Missing manifests are regenerated from the existing cache without reparsing
+unchanged files. The compact inspection
+manifest is best-effort: a failed write or a size above 64MiB adds a warning and
+removes a stale regular manifest, without vetoing the authoritative commit.
+Failed manifest writes are retried only when cache bytes change or on reopen.
+Paths outside the workspace root are omitted; non-UTF8 path bytes are displayed
+with lossy replacement in this inspection-only list.
+Durability against sudden machine power loss is not claimed. The authoritative
+completion input remains the existing immutable in-process symbol snapshot;
+this inspection list does not add foreground filesystem work.

@@ -1907,6 +1907,8 @@ impl EditorData {
                 );
                 self.common.proxy.request_async(
                     lapce_rpc::proxy::ProxyRequest::PhpCompletionQuery {
+                        preferred_namespace: None,
+                        preferred_imports: vec![],
                         token: name,
                         kinds: vec!["method".into()],
                         container: Some(owner),
@@ -4106,6 +4108,19 @@ impl EditorData {
                 context,
                 scope.class.clone(),
             );
+            request.revision = Some(doc.rev());
+            request.current_namespace = scope.namespace.clone();
+            request.imports = scope.imports.clone();
+            // Proxy reports canonical workspace paths; canonical root is
+            // attached by the background response path, not via UI-thread I/O.
+            request.workspace_root = ws_root.clone();
+            if crate::php_completion::class_position(&request) {
+                request.source = doc.buffer.with_untracked(|buffer| {
+                    (buffer.text().len() <= 256 * 1024)
+                        .then(|| std::sync::Arc::<str>::from(buffer.text().slice_to_cow(..).into_owned()))
+                });
+                request.import_context = request.source.as_deref().map(lapce_php::import::ImportContext::parse);
+            }
             let receiver = crate::php_completion::receiver(&prefix);
             if matches!(
                 request.context,
@@ -4541,12 +4556,19 @@ impl EditorData {
         let (kinds, static_only) = crate::php_completion::query_filters(&request);
         let container = request.owner.clone();
         let allow_nonpublic = request.allow_nonpublic;
+        let scoped = crate::php_completion::class_position(&request);
+        let preferred_namespace = (scoped && !request.current_namespace.is_empty()).then(|| request.current_namespace.clone());
+        let preferred_imports = if scoped { request.imports.values().cloned().collect() } else { vec![] };
+        let workspace_root = request.workspace_root.clone();
         let send = create_ext_action(
             self.common.scope,
-            move |(state, symbols): (
+            move |(state, symbols, canonical_root): (
                 String,
                 Vec<lapce_rpc::proxy::PhpIndexSymbol>,
+                Option<std::path::PathBuf>,
             )| {
+                let mut request = request.clone();
+                request.workspace_root = canonical_root;
                 if doc.rev() != rev {
                     return;
                 }
@@ -4589,6 +4611,8 @@ impl EditorData {
             }
             proxy.request_async(
                 lapce_rpc::proxy::ProxyRequest::PhpCompletionQuery {
+                    preferred_namespace,
+                    preferred_imports,
                     token: prefix,
                     kinds,
                     container,
@@ -4600,7 +4624,8 @@ impl EditorData {
                     if let Ok(ProxyResponse::PhpIndexQuery { state, symbols }) =
                         response
                     {
-                        send((state, symbols));
+                        let canonical_root = workspace_root.as_deref().and_then(|root| root.canonicalize().ok()).or_else(|| workspace_root.clone());
+                        send((state, symbols, canonical_root));
                     }
                 },
             );
@@ -4844,6 +4869,9 @@ impl EditorData {
         item: &CompletionItem,
     ) -> anyhow::Result<()> {
         let doc = self.doc();
+        if let Some(revision) = item.data.as_ref().and_then(|data| data.get("native_php_revision")).and_then(serde_json::Value::as_u64) {
+            anyhow::ensure!(revision == doc.rev(), "native PHP completion is stale; request completion again");
+        }
         let buffer = doc.buffer.get_untracked();
         let cursor = self.cursor().get_untracked();
         let path = doc.content.with_untracked(|c| c.path().cloned());
