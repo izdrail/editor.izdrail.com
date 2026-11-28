@@ -152,7 +152,12 @@ jobs:
         run: bash scripts/build-linux-hosted.sh
 
       - name: Install synthetic GUI capture dependencies
-        run: sudo apt-get install -y -qq xvfb xdotool scrot xclip libgl1-mesa-dri mesa-vulkan-drivers tesseract-ocr python3-pil
+        run: sudo apt-get install -y -qq xvfb xdotool scrot xclip libgl1-mesa-dri mesa-vulkan-drivers tesseract-ocr python3-pil gdb
+
+      - name: Configure bounded native crash diagnostics
+        run: |
+          mkdir -p target/gui-acceptance
+          printf '%s\n' "$GITHUB_WORKSPACE/target/gui-acceptance/core.%p" | sudo tee /proc/sys/kernel/core_pattern
 
       - name: Capture composer keyboard states
         env:

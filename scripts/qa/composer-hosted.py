@@ -2,6 +2,7 @@
 """Capture synthetic composer states. PNG review is a separate acceptance gate."""
 import os
 import re
+import resource
 import shutil
 from pathlib import Path
 import subprocess
@@ -41,7 +42,13 @@ pty_audit.mkdir(exist_ok=True)
 pty_fixture = Path(__file__).with_name('terminal-pty-fixture.py').resolve()
 with (config / 'settings.toml').open('a') as settings:
     settings.write('\n[terminal.default-profile]\nlinux = "qa-pty"\n[terminal.profiles.qa-pty]\ncommand = "python3"\narguments = ' + json.dumps([str(pty_fixture), str(pty_audit)]) + '\n')
-env = os.environ | {'GRAVITY_QA_PROJECT_SCAN_DELAY_MS': '4000', 'LAPCE_DEBUG_UI_TRACE': '1', 'LAPCE_TERMINAL_UI_TRACE': '1', 'LAPCE_SCM_TRACE': '1', 'HOME': str(home), 'DISPLAY': ':97', 'XDG_CONFIG_HOME': str(home / '.config'), 'XDG_DATA_HOME': str(home / '.local/share')}
+# Bound crash dumps on this disposable hosted runner, never retry a crash.
+core_limit = 512 * 1024 * 1024
+_, core_hard_limit = resource.getrlimit(resource.RLIMIT_CORE)
+if core_hard_limit != resource.RLIM_INFINITY:
+    core_limit = min(core_limit, core_hard_limit)
+resource.setrlimit(resource.RLIMIT_CORE, (core_limit, core_hard_limit))
+env = os.environ | {'RUST_BACKTRACE': 'full', 'GRAVITY_QA_PROJECT_SCAN_DELAY_MS': '4000', 'LAPCE_DEBUG_UI_TRACE': '1', 'LAPCE_TERMINAL_UI_TRACE': '1', 'LAPCE_SCM_TRACE': '1', 'HOME': str(home), 'DISPLAY': ':97', 'XDG_CONFIG_HOME': str(home / '.config'), 'XDG_DATA_HOME': str(home / '.local/share')}
 for name in ['LAPCE_LLM_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY']:
     env.pop(name, None)
 
@@ -2151,6 +2158,23 @@ with (out / 'xvfb.log').open('w') as xlog, (out / 'editor.log').open('w') as log
         (out / 'result.txt').write_text('Capture completed; source unchanged; no Send activation. Inspect PNGs before visual acceptance.\n')
     finally:
         if app is not None:
+            # Capture the original crashed process, not a second launch with
+            # different timing. Workflow routes cores here; do not upload them.
+            if app.poll() is not None and app.returncode < 0:
+                with (out / 'startup-native-backtrace.log').open('w') as crash_log:
+                    crash_log.write(f'pid={app.pid} returncode={app.returncode} core_limit={core_limit}\n')
+                    crash_log.flush()
+                    core = out / f'core.{app.pid}'
+                    if core.is_file() and shutil.which('gdb'):
+                        try:
+                            subprocess.run(['gdb', '--batch', '-ex', 'set pagination off',
+                                '-ex', 'info sharedlibrary', '-ex', 'thread apply all bt',
+                                binary, str(core)], stdout=crash_log,
+                                stderr=subprocess.STDOUT, timeout=60, check=False)
+                        except subprocess.TimeoutExpired:
+                            crash_log.write('gdb timed out after60seconds\n')
+                    else:
+                        crash_log.write(f'core_exists={core.is_file()} gdb_available={bool(shutil.which("gdb"))}\n')
             app.terminate()
             try:
                 app.wait(timeout=5)
