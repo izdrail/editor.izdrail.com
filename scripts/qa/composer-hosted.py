@@ -1459,7 +1459,13 @@ with (out / 'xvfb.log').open('w') as xlog, (out / 'editor.log').open('w') as log
             run('key', 'ctrl+End')
             if back:
                 run('key', *(['Left'] * back)); run('key', 'ctrl+space')
-            time.sleep(2); shot(capture)
+            time.sleep(2)
+            if not back:
+                # Explicitly show Problems via its status control. A new Wrap
+                # control changes tab order; prior focus sequences aren't proof.
+                run('mousemove', '40', '783', 'click', '1')
+                time.sleep(1)
+            shot(capture)
             # Read rendered pixels, not source labels or successful key dispatch.
             image = out / (capture + '.png')
             from PIL import Image

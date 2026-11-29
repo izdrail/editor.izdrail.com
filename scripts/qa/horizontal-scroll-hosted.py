@@ -112,15 +112,20 @@ with (out/'horizontal-xvfb.log').open('w') as xlog, (out/'horizontal-editor.log'
         restored = words('horizontal-wrap-off-restored')
         if 'NEXT_LOGICAL_LINE' not in ' '.join(r['text'] for r in restored): raise RuntimeError('Wrap off did not restore logical lines')
         if 'wrap-style = "none"' not in settings.read_text(): raise RuntimeError('Restored none not persisted')
-        markdown = root/'wrapping.md'
-        markdown.write_text('# Markdown wrapping\n\n' + ('readable prose continues here ' * 120) + '\nMARKDOWN_NEXT_LINE\n')
-        key('key','ctrl+o'); time.sleep(.3)
-        key('type','--clearmodifiers',str(markdown)); key('key','Return'); time.sleep(2)
-        shot('horizontal-markdown-still-wraps')
-        key('key','alt+Left'); time.sleep(1)
         key('windowsize',window,'900','700')
         time.sleep(1)
         shot('horizontal-narrow-status')
+        app.terminate(); app.wait(timeout=5); app = None
+        markdown = root/'wrapping.md'
+        markdown.write_text('# Markdown wrapping\n\n' + ('readable prose continues here ' * 120) + '\nMARKDOWN_NEXT_LINE\n')
+        app = subprocess.Popen([binary,str(markdown),'--new','--wait'],env=env,stdout=log,stderr=subprocess.STDOUT)
+        time.sleep(4)
+        found = subprocess.run(['xdotool','search','--onlyvisible','--class','lapce'],env=env,capture_output=True,text=True,check=True,timeout=5)
+        markdown_window = found.stdout.splitlines()[0]
+        key('windowsize',markdown_window,'1443','900')
+        key('windowfocus','--sync',markdown_window)
+        time.sleep(2)
+        shot('horizontal-markdown-still-wraps')
         app.terminate(); app.wait(timeout=5); app = None
         large = root/'minified.php'
         large.write_text('<?php /*' + 'x' * 1048576 + '*/\n')
@@ -132,6 +137,7 @@ with (out/'horizontal-xvfb.log').open('w') as xlog, (out/'horizontal-editor.log'
             if app.poll() is not None: raise RuntimeError('1MiB line native exit')
             time.sleep(.5)
         else: raise RuntimeError('1MiB line startup exceeded60s')
+        key('windowsize',found.stdout.splitlines()[0],'1443','900')
         key('windowfocus','--sync',found.stdout.splitlines()[0])
         time.sleep(3)
         key('key','ctrl+Home')
@@ -153,7 +159,7 @@ with (out/'horizontal-xvfb.log').open('w') as xlog, (out/'horizontal-editor.log'
             if large.read_text().endswith('/*tail*/'): break
             time.sleep(.1)
         else: raise RuntimeError('1MiB line scroll/end typing-save exceeded3s')
-        (out/'horizontal-large-line-latency.log').write_text(f'1MiB open+type-save: {typed-typing_started:.3f}s; scroll+end-type-save: {time.monotonic()-typed:.3f}s\n')
+        (out/'horizontal-large-line-latency.log').write_text(f'1MiB type-save: {typed-typing_started:.3f}s; scroll+end-type-save: {time.monotonic()-typed:.3f}s\n')
         (out/'horizontal-result.log').write_text(settings.read_text()+'\nDefault logical lines visible; Shift+wheel moved viewport; wrap On/Off persisted and reflowed.\n')
     finally:
         if app is not None and app.poll() is None: app.terminate(); app.wait(timeout=5)
