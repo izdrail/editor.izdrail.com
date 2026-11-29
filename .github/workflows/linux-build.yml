@@ -159,6 +159,12 @@ jobs:
           mkdir -p target/gui-acceptance
           printf '%s\n' "$GITHUB_WORKSPACE/target/gui-acceptance/core.%p" | sudo tee /proc/sys/kernel/core_pattern
 
+      - name: Probe repeated native startup and UI responses
+        env:
+          LIBGL_ALWAYS_SOFTWARE: 1
+          WGPU_BACKEND: vulkan
+        run: python3 scripts/qa/startup-soak-hosted.py target/release/gravity target/gui-acceptance
+
       - name: Capture composer keyboard states
         env:
           LIBGL_ALWAYS_SOFTWARE: 1
