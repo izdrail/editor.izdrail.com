@@ -4,6 +4,8 @@ use directories::{BaseDirs, ProjectDirs};
 
 use crate::meta::NAME;
 
+static LOGS_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 pub struct Directory {}
 
 impl Directory {
@@ -49,7 +51,15 @@ impl Directory {
 
     /// Get the path to logs directory
     /// Each log file is for individual application startup
+    /// Set once before logging starts. A location change takes effect on restart.
+    pub fn set_logs_directory(path: PathBuf) -> std::io::Result<()> {
+        if !path.is_absolute() { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Log directory must be absolute")); }
+        std::fs::create_dir_all(&path)?;
+        LOGS_OVERRIDE.set(path).map_err(|_| std::io::Error::new(std::io::ErrorKind::AlreadyExists, "Log directory already selected"))
+    }
+
     pub fn logs_directory() -> Option<PathBuf> {
+        if let Some(path) = LOGS_OVERRIDE.get() { return Some(path.clone()); }
         if let Some(dir) = Self::data_local_directory() {
             let dir = dir.join("logs");
             if !dir.exists() {

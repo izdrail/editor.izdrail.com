@@ -6,11 +6,11 @@ use tracing_subscriber::{filter::Targets, reload::Handle};
 use crate::tracing::*;
 
 #[inline(always)]
-pub(super) fn logging() -> (Handle<Targets>, Option<WorkerGuard>) {
+pub(super) fn logging(configured_level: &str) -> (Handle<Targets>, Option<WorkerGuard>) {
     use tracing_subscriber::{filter, fmt, prelude::*, reload};
 
     let debug_mode = lapce_core::diagnostics::is_debug();
-    if debug_mode {
+    {
         if let Some(dir) = Directory::logs_directory() {
             lapce_core::diagnostics::prune_logs(
                 &dir,
@@ -35,20 +35,7 @@ pub(super) fn logging() -> (Handle<Targets>, Option<WorkerGuard>) {
         None => (None, None),
     };
 
-    let log_file_filter_targets = if debug_mode {
-        filter::Targets::new()
-            .with_target("lapce_app", LevelFilter::TRACE)
-            .with_target("lapce_proxy", LevelFilter::TRACE)
-            .with_target("lapce_core", LevelFilter::TRACE)
-            .with_target("lapce_rpc", LevelFilter::TRACE)
-            .with_default(LevelFilter::DEBUG)
-    } else {
-        filter::Targets::new()
-            .with_target("lapce_app", LevelFilter::DEBUG)
-            .with_target("lapce_proxy", LevelFilter::DEBUG)
-            .with_target("lapce_core", LevelFilter::DEBUG)
-            .with_default(LevelFilter::from_level(TraceLevel::INFO))
-    };
+    let log_file_filter_targets = editor_targets(configured_level, debug_mode);
     let (log_file_filter, reload_handle) =
         reload::Subscriber::new(log_file_filter_targets);
 
@@ -83,8 +70,10 @@ pub(super) fn logging() -> (Handle<Targets>, Option<WorkerGuard>) {
 }
 
 pub(super) fn panic_hook() {
+    let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         lapce_core::diagnostics::record_panic("lapce", info);
+        previous(info);
         let thread = std::thread::current();
         let thread = thread.name().unwrap_or("main");
         let backtrace = backtrace::Backtrace::new();
@@ -170,4 +159,53 @@ pub fn error_notification(title: &str, msg: &str) {
             msg,
         ])
         .spawn();
+}
+
+
+#[derive(Default)]
+pub(super) struct StartupOptions {
+    pub editor_log_level: String,
+    pub editor_log_directory: String,
+}
+fn parse_startup_options(text: &str) -> StartupOptions {
+    let value = toml::from_str::<toml::Value>(text).ok();
+    let debug = value.as_ref().and_then(|v| v.get("debug"));
+    StartupOptions {
+        editor_log_level: debug.and_then(|v| v.get("editor-log-level")).and_then(|v| v.as_str())
+            .filter(|v| matches!(*v, "error" | "warn" | "info" | "debug" | "trace")).unwrap_or("debug").into(),
+        editor_log_directory: debug.and_then(|v| v.get("editor-log-directory")).and_then(|v| v.as_str()).unwrap_or_default().into(),
+    }
+}
+pub(super) fn startup_options() -> StartupOptions {
+    let text = Directory::config_directory()
+        .and_then(|directory| std::fs::read_to_string(directory.join("settings.toml")).ok()).unwrap_or_default();
+    parse_startup_options(&text)
+}
+pub(super) fn editor_targets(level: &str, debug_mode: bool) -> Targets {
+    let level = if debug_mode { LevelFilter::TRACE } else { match level {
+        "error" => LevelFilter::ERROR, "warn" => LevelFilter::WARN,
+        "info" => LevelFilter::INFO, "trace" => LevelFilter::TRACE,
+        _ => LevelFilter::DEBUG,
+    }};
+    Targets::new().with_target("lapce_app", level).with_target("lapce_proxy", level)
+        .with_target("lapce_core", level).with_target("lapce_rpc", level)
+        .with_default(if debug_mode { LevelFilter::DEBUG } else { LevelFilter::INFO })
+}
+
+#[cfg(test)]
+mod editor_diagnostic_tests {
+    #[test]
+    fn startup_ignores_unrelated_invalid_debug_fields() {
+        let options = super::parse_startup_options("[debug]\nxdebug-port = 'bad'\neditor-log-level = 'warn'\neditor-log-directory = '/tmp/editor-logs'\n");
+        assert_eq!(options.editor_log_level, "warn");
+        assert_eq!(options.editor_log_directory, "/tmp/editor-logs");
+    }
+    #[test]
+    fn explicit_debug_keeps_trace_and_external_debug_on_reload() {
+        let targets = super::editor_targets("error", true);
+        let text = targets.to_string();
+        assert!(text.contains("lapce_app=trace"), "{text}");
+        assert_eq!(targets.default_level(), Some(tracing::level_filters::LevelFilter::DEBUG));
+        assert_eq!(super::editor_targets("warn", false).default_level(), Some(tracing::level_filters::LevelFilter::INFO));
+    }
 }

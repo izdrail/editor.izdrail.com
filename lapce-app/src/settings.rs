@@ -2172,7 +2172,13 @@ fn debug_connection_view(common: Rc<CommonData>) -> impl View {
                 });
             }).style(move |s| ai_button_style(s, config)),
         label(move || status.get()).style(|s| s.max_width_pct(100.0).text_overflow(floem::style::TextOverflow::Wrap)),
-        label(|| format!("Debug adapter errors and output use the editor log: {}", lapce_core::directory::Directory::logs_directory().map(|p| p.display().to_string()).unwrap_or_else(|| "unavailable".into())))
+        label(|| "Open editor logs".to_string()).keyboard_navigable()
+            .on_click_stop(move |_| {
+                if let Some(path) = lapce_core::directory::Directory::logs_directory() {
+                    crate::window_tab::open_uri(&path);
+                }
+            }).style(move |s| ai_button_style(s, config)),
+        label(|| format!("Editor-process logs and always-on panic/freeze reports (may contain private paths): {}. Separate proxy/DAP/remote logs are not relocated.", lapce_core::directory::Directory::logs_directory().map(|p| p.display().to_string()).unwrap_or_else(|| "unavailable".into())))
             .style(|s| s.max_width_pct(100.0).text_overflow(floem::style::TextOverflow::Wrap)),
     )).style(|s| s.flex_col().gap(10.0).padding_vert(12.0).width_pct(100.0))
 }

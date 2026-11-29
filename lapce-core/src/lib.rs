@@ -64,3 +64,5 @@ mod smart_editing_tests;
 pub mod pairing_context;
 
 pub mod bracket_matching;
+
+pub mod recent_events;

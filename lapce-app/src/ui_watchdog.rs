@@ -96,6 +96,8 @@ fn write_stall(directory: &Path, tid: Option<u64>, delay: u64) {
     }
     #[cfg(not(target_os = "linux"))]
     report.push_str("Native UI-thread stack capture is unavailable on this platform.\n");
+    report.push_str("\nRecent structural events (no source text):\n");
+    report.push_str(&lapce_core::recent_events::snapshot());
     report.push_str("\nNo unsafe cross-thread Rust unwind attempted. Linux stack is a kernel stack, not a userspace backtrace.\n");
     // Keep only the latest stall and latest recovery, never an unbounded log.
     atomic_write(&directory.join(format!("ui-stall-{}-latest.log", std::process::id())), &report);
@@ -145,6 +147,6 @@ mod tests {
         let report = std::fs::read_to_string(dir.path().join(format!("ui-stall-{}-latest.log", std::process::id()))).unwrap();
         assert!(report.contains("delayed 2100ms"));
         assert!(report.contains("not a userspace backtrace"));
-        assert!(report.len() < 70000);
+        assert!(report.len() < 100000);
     }
 }

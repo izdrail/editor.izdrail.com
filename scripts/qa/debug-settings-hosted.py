@@ -19,7 +19,9 @@ home = root / 'home'
 config = home / '.config/lapce-nightly'
 config.mkdir(parents=True)
 settings = config / 'settings.toml'
-settings.write_text('[core]\nmodal = false\n[ai-chat]\nenabled = false\n[ai-autocomplete]\nenabled = false\nauto-trigger = false\n')
+initial_logs = root / 'logs-before-restart'
+custom_logs = root / 'logs-after-restart'
+settings.write_text(f'[debug]\neditor-log-level = \"warn\"\neditor-log-directory = \"{initial_logs}\"\n[core]\nmodal = false\n[ai-chat]\nenabled = false\n[ai-autocomplete]\nenabled = false\nauto-trigger = false\n')
 project = root / 'project'
 project.mkdir()
 env = os.environ | {'HOME': str(home), 'XDG_CONFIG_HOME': str(home / '.config'), 'XDG_DATA_HOME': str(home / '.local/share'), 'DISPLAY': ':99', 'RUST_BACKTRACE': 'full'}
@@ -142,11 +144,47 @@ with (out / 'debug-settings-xvfb.log').open('w') as xlog, (out / 'debug-settings
                 shot('debug-settings-valid-port')
                 if not re.search(r'xdebug-port\s*=\s*9017\b', settings.read_text()):
                     raise RuntimeError('Valid port not persisted')
+                # Change the live logging filter through its actual settings row.
+                search_settings('editor log level')
+                click_word('warn', 'editor-diagnostics-level-before')
+                key('key', 'ctrl+a')
+                key('type', '--clearmodifiers', 'trace')
+                time.sleep(2)
+                shot('editor-diagnostics-live-trace')
+                current = '\n'.join(p.read_text(errors='replace') for p in initial_logs.glob('lapce.*.log'))
+                if 'Editor diagnostic log filter reloaded' not in current:
+                    raise RuntimeError('Live trace setting did not enable debug log event')
+                search_settings('editor log directory')
+                # Existing path value is long: locate its unique final component.
+                rows = words('editor-diagnostics-directory-before')
+                matches = [r for r in rows if 'logs-before-restart' in r['text']]
+                if not matches:
+                    raise RuntimeError('Custom editor directory value not visible')
+                row = matches[-1]
+                key('mousemove', str(int(row['left'])+10), str(int(row['top'])+5), 'click', '1')
+                key('key', 'ctrl+a')
+                key('type', '--clearmodifiers', str(custom_logs))
+                time.sleep(2)
+                shot('editor-diagnostics-directory-saved')
+                if str(custom_logs) not in settings.read_text():
+                    raise RuntimeError('Custom directory did not persist')
+                if custom_logs.exists():
+                    raise RuntimeError('Log location changed before restart')
+
             else:
                 search_settings('xdebug port')
                 rows = words('debug-settings-reopened-port')
                 if not any(r['text'].strip() == '9017' for r in rows):
                     raise RuntimeError('Port9017 did not survive relaunch')
+                if not list(custom_logs.glob('lapce.*.log')):
+                    raise RuntimeError('Restart did not create editor log in configured directory')
+                search_settings('debug')
+                shot('editor-diagnostics-reopened-directory')
+                search_settings('editor log level')
+                rows = words('editor-diagnostics-reopened-trace')
+                if not any(r['text'].strip() == 'trace' for r in rows):
+                    raise RuntimeError('Trace log level did not survive restart')
+
             app.terminate()
             app.wait(timeout=5)
             app = None

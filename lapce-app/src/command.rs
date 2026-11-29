@@ -835,7 +835,7 @@ pub enum LapceWorkbenchCommand {
     JumpHighlightPrev,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, strum_macros::IntoStaticStr)]
 pub enum InternalCommand {
     SendSelectionToChat { text: String },
     ReloadConfig,

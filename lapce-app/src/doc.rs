@@ -1280,6 +1280,7 @@ impl Doc {
     }
 
     pub fn trigger_syntax_change(&self, edits: Option<SmallVec<[SyntaxEdit; 3]>>) {
+        lapce_core::recent_events::record(lapce_core::recent_events::Event::SyntaxRevision(self.rev()));
         let (rev, text) =
             self.buffer.with_untracked(|b| (b.rev(), b.text().clone()));
 

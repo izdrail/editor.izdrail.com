@@ -1,7 +1,6 @@
-//! Opt-in diagnostics: debug mode switch, crash reports and log pruning.
+//! Debug verbosity switch, always-on panic reports and bounded log pruning.
 //!
-//! Nothing here does anything unless debug mode is enabled with `--debug`
-//! or `LAPCE_DEBUG=1`, so default behaviour is unchanged.
+//! Panic evidence is retained by default. Extra trace verbosity stays opt-in.
 
 use std::{
     io::Write,
@@ -19,7 +18,7 @@ pub const DEBUG_ENV: &str = "LAPCE_DEBUG";
 pub const CRASH_LOG_NAME: &str = "crash.log";
 /// The crash log is rotated to `crash.log.1` once it grows past this size.
 pub const MAX_CRASH_LOG_BYTES: u64 = 2 * 1024 * 1024;
-/// Total size cap for rotated `*.log` files in the logs directory.
+/// Total size cap for recognized editor-owned log files.
 pub const MAX_LOGS_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
 
 static DEBUG: AtomicBool = AtomicBool::new(false);
@@ -101,19 +100,36 @@ pub fn format_crash_report(
 
 /// Append a report to `path`, rotating to `<path>.1` when over the size cap.
 pub fn append_crash_report(path: &Path, report: &str) -> std::io::Result<()> {
+    static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = match WRITE_LOCK.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "Crash report writer busy; report omitted to avoid blocking panic hook"));
+        }
+    };
+    let max = MAX_CRASH_LOG_BYTES as usize;
+    let marker = "\n[report truncated to crash log cap]\n";
+    let mut end = report.len().min(max - marker.len());
+    while !report.is_char_boundary(end) { end -= 1; }
+    let truncated = report.len() > max;
+    let bytes = if truncated { &report[..end] } else { report };
+    let size = bytes.len() + if truncated { marker.len() } else { 0 };
     if std::fs::metadata(path)
-        .map(|m| m.len() >= MAX_CRASH_LOG_BYTES)
+        .map(|m| m.len().saturating_add(size as u64) > MAX_CRASH_LOG_BYTES)
         .unwrap_or(false)
     {
         let mut rotated = path.as_os_str().to_owned();
         rotated.push(".1");
-        let _ = std::fs::rename(path, rotated);
+        if Path::new(&rotated).exists() { std::fs::remove_file(&rotated)?; }
+        std::fs::rename(path, rotated)?;
     }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)?;
-    file.write_all(report.as_bytes())?;
+    file.write_all(bytes.as_bytes())?;
+    if truncated { file.write_all(marker.as_bytes())?; }
     file.flush()
 }
 
@@ -142,16 +158,14 @@ pub fn record_panic_to(path: &Path, process: &str, info: &PanicHookInfo<'_>) {
         location.as_deref(),
         &backtrace,
     );
+    let report = format!("{report}Recent structural events (no source text):\n{}\n", crate::recent_events::snapshot());
     if let Err(err) = append_crash_report(path, &report) {
         eprintln!("failed to write crash report to {}: {err}", path.display());
     }
 }
 
-/// Record a panic to the default crash log. Does nothing outside debug mode.
+/// Record a panic to the default crash log, always capturing a backtrace.
 pub fn record_panic(process: &str, info: &PanicHookInfo<'_>) {
-    if !is_debug() {
-        return;
-    }
     if let Some(path) = crash_log_path() {
         record_panic_to(&path, process, info);
     }
@@ -167,18 +181,25 @@ pub fn install_panic_hook_at(path: PathBuf, process: &'static str) {
     }));
 }
 
-/// Install the crash-report panic hook on the default crash log. Does
-/// nothing outside debug mode.
+/// Install the always-on crash-report panic hook on the default crash log.
 pub fn install_panic_hook(process: &'static str) {
-    if !is_debug() {
-        return;
-    }
     if let Some(path) = crash_log_path() {
         install_panic_hook_at(path, process);
     }
 }
 
-/// Delete the oldest `*.log*` files in `dir` until the total size is at most
+fn owned_log_name(name: &str) -> bool {
+    if matches!(name, "crash.log" | "crash.log.1") { return true; }
+    for prefix in ["lapce.", "lapce-proxy."] {
+        if let Some(date) = name.strip_prefix(prefix).and_then(|n| n.strip_suffix(".log")) {
+            return date.len() == 10 && date.bytes().enumerate().all(|(i, b)|
+                if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() });
+        }
+    }
+    false // ui-stall retention has its own bounded, per-PID cleanup.
+}
+
+/// Delete only recognized editor-owned log files until the total size is at most
 /// `max_total` bytes. Returns the number of files removed.
 pub fn prune_logs(dir: &Path, max_total: u64) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -186,8 +207,9 @@ pub fn prune_logs(dir: &Path, max_total: u64) -> usize {
     };
     let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().contains(".log"))
+        .filter(|e| owned_log_name(&e.file_name().to_string_lossy()))
         .filter_map(|e| {
+            if !e.file_type().ok()?.is_file() { return None; }
             let meta = e.metadata().ok()?;
             meta.is_file().then(|| {
                 (meta.modified().unwrap_or(UNIX_EPOCH), meta.len(), e.path())
@@ -296,7 +318,7 @@ pub fn support_summary(version: &str, autocomplete: &str, chat: &str) -> String 
         "ollama" => "Configured model endpoint",
         _ => "Other configured backend",
     };
-    format!("Gravity Editor diagnostics\n\nBuild: {version}\nPlatform: {} {}\nDebug logging: {}\n\nInline suggestions: {}\nAgent chat: {}\nConnection health: not tested\n\nPrivacy: endpoints, model IDs, account details, private paths and crash-log contents are omitted.\nLocal configuration keeps its existing storage location for compatibility.",
+    format!("Gravity Editor diagnostics\n\nBuild: {version}\nPlatform: {} {}\nVerbose trace override: {}\nPanic and freeze reports: always on, stored locally (may contain paths and panic values)\n\nInline suggestions: {}\nAgent chat: {}\nConnection health: not tested\n\nPrivacy: endpoints, model IDs, account details, private paths and crash-log contents are omitted.\nLocal configuration keeps its existing storage location for compatibility.",
         std::env::consts::OS, std::env::consts::ARCH,
         if is_debug() { "on" } else { "off" }, backend(autocomplete), backend(chat))
 }
@@ -379,7 +401,7 @@ mod tests {
     #[test]
     fn prune_removes_oldest_but_keeps_newest() {
         let dir = tempfile::tempdir().unwrap();
-        for (i, name) in ["a.log", "b.log", "c.log"].iter().enumerate() {
+        for (i, name) in ["lapce.2026-01-01.log", "lapce.2026-01-02.log", "lapce.2026-01-03.log"].iter().enumerate() {
             let p = dir.path().join(name);
             std::fs::write(&p, vec![b'x'; 100]).unwrap();
             let t = UNIX_EPOCH + std::time::Duration::from_secs(1000 + i as u64);
@@ -390,12 +412,56 @@ mod tests {
                 .set_modified(t)
                 .unwrap();
         }
-        std::fs::write(dir.path().join("notes.txt"), "keep").unwrap();
+        for name in ["notes.txt", "unrelated.log", "lapce.notes.log", "lapce-proxy.backup.log", "company.log.1"] {
+            std::fs::write(dir.path().join(name), "keep").unwrap();
+        }
         assert_eq!(prune_logs(dir.path(), 150), 2);
-        assert!(!dir.path().join("a.log").exists());
-        assert!(!dir.path().join("b.log").exists());
-        assert!(dir.path().join("c.log").exists());
-        assert!(dir.path().join("notes.txt").exists());
+        assert!(!dir.path().join("lapce.2026-01-01.log").exists());
+        assert!(!dir.path().join("lapce.2026-01-02.log").exists());
+        assert!(dir.path().join("lapce.2026-01-03.log").exists());
+        for name in ["notes.txt", "unrelated.log", "lapce.notes.log", "lapce-proxy.backup.log", "company.log.1"] {
+            assert!(dir.path().join(name).exists());
+        }
         assert_eq!(prune_logs(dir.path(), 0), 0);
     }
+    #[test]
+    fn oversized_crash_report_is_bounded_before_and_after_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CRASH_LOG_NAME);
+        let big = "é".repeat(MAX_CRASH_LOG_BYTES as usize);
+        append_crash_report(&path, &big).unwrap();
+        append_crash_report(&path, &big).unwrap();
+        for name in [CRASH_LOG_NAME, "crash.log.1"] {
+            let text = std::fs::read_to_string(dir.path().join(name)).unwrap();
+            assert!(text.len() <= MAX_CRASH_LOG_BYTES as usize);
+            assert!(text.contains("report truncated"));
+        }
+    }
+
+    #[test]
+    fn caught_panic_writes_report_and_chains_hook() {
+        // Isolate process-global hooks from parallel workspace tests.
+        const CHILD: &str = "LAPCE_QA_CAUGHT_PANIC_FILE";
+        if let Some(path) = std::env::var_os(CHILD) {
+            use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+            let called = Arc::new(AtomicBool::new(false));
+            let hook_called = called.clone();
+            std::panic::set_hook(Box::new(move |_| { hook_called.store(true, Ordering::SeqCst); }));
+            install_panic_hook_at(path.into(), "caught-panic-test");
+            assert!(std::panic::catch_unwind(|| panic!("diagnostic test panic")).is_err());
+            assert!(called.load(Ordering::SeqCst));
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CRASH_LOG_NAME);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "diagnostics::tests::caught_panic_writes_report_and_chains_hook", "--nocapture"])
+            .env(CHILD, &path).status().unwrap();
+        assert!(status.success());
+        let report = std::fs::read_to_string(path).unwrap();
+        for expected in ["diagnostic test panic", "caught-panic-test", "backtrace:", "Recent structural events"] {
+            assert!(report.contains(expected));
+        }
+    }
+
 }

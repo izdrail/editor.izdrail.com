@@ -1925,6 +1925,7 @@ impl WindowTabData {
     }
 
     pub fn run_internal_command(&self, cmd: InternalCommand) {
+        lapce_core::recent_events::record(lapce_core::recent_events::Event::InternalCommand((&cmd).into()));
         let cx = self.scope;
         match cmd {
             InternalCommand::SendSelectionToChat { text } => {
@@ -4681,7 +4682,7 @@ impl WindowTabData {
 }
 
 /// Open path with the default application without blocking.
-fn open_uri(path: &Path) {
+pub(crate) fn open_uri(path: &Path) {
     match open::that(path) {
         Ok(_) => {
             debug!("opened active file: {path:?}");

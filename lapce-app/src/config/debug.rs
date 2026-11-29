@@ -4,6 +4,10 @@ use structdesc::FieldNames;
 #[derive(FieldNames, Debug, Clone, Deserialize, Serialize)]
 #[serde(default, rename_all = "kebab-case")]
 pub struct DebugConfig {
+    #[field_names(desc = "Rust editor log level: error, warn, info, debug or trace. Applies immediately. Trace may include private paths and debug values.")]
+    pub editor_log_level: String,
+    #[field_names(desc = "Optional absolute directory for this editor process only: logs, always-written panic reports and freeze diagnostics. Reports may contain private paths and panic values. Empty uses default. Requires restart. Separate proxy/remote logs keep their default location.")]
+    pub editor_log_directory: String,
     #[field_names(desc = "Enable debugging. Existing sessions are not stopped when disabled.")]
     pub enabled: bool,
     #[field_names(desc = "Enable PHP/Xdebug through the managed PHP debug adapter.")]
@@ -35,6 +39,8 @@ impl Default for DebugConfig {
     fn default() -> Self {
         let options = lapce_rpc::debug::DebugOptions::default();
         Self {
+            editor_log_level: "debug".into(),
+            editor_log_directory: String::new(),
             enabled: options.enabled,
             xdebug_enabled: options.xdebug_enabled,
             xdebug_host: options.xdebug_host,
@@ -66,6 +72,13 @@ impl DebugConfig {
             toml_edit::Value::Boolean(v) => serde_json::json!(v.value()),
             _ => return Err("Unsupported Debug setting value".into()),
         };
+        if !matches!(data["editor-log-level"].as_str(), Some("error" | "warn" | "info" | "debug" | "trace")) {
+            return Err("Editor log level must be error, warn, info, debug or trace".into());
+        }
+        let directory = data["editor-log-directory"].as_str().unwrap_or_default();
+        if !directory.is_empty() && !std::path::Path::new(directory).is_absolute() {
+            return Err("Editor log directory must be an absolute path (restart required)".into());
+        }
         let options: lapce_rpc::debug::DebugOptions = serde_json::from_value(data).map_err(|e| e.to_string())?;
         options.validate()
     }
@@ -93,5 +106,8 @@ mod tests {
         assert!(DebugConfig::validate_setting("xdebug-port", &toml_edit::Value::from(9005_i64)).is_ok());
         assert!(DebugConfig::validate_setting("path-mappings", &toml_edit::Value::from("[]")).is_err());
         assert!(DebugConfig::validate_setting("unknown", &toml_edit::Value::from(true)).is_err());
+        assert!(DebugConfig::validate_setting("editor-log-level", &toml_edit::Value::from("trace")).is_ok());
+        assert!(DebugConfig::validate_setting("editor-log-level", &toml_edit::Value::from("verbose")).is_err());
+        assert!(DebugConfig::validate_setting("editor-log-directory", &toml_edit::Value::from("relative/path")).is_err());
     }
 }

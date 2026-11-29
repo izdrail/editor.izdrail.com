@@ -175,7 +175,7 @@ pub struct AppInfo {
     pub windows: Vec<WindowInfo>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, strum_macros::IntoStaticStr)]
 pub enum AppCommand {
     SaveApp,
     NewWindow { folder: Option<PathBuf> },
@@ -204,6 +204,10 @@ impl AppData {
         let config =
             LapceConfig::load(&LapceWorkspace::default(), &[], &self.plugin_paths);
 
+        if let Err(error) = self.tracing_handle.reload(logging::editor_targets(&config.debug.editor_log_level, lapce_core::diagnostics::is_debug())) {
+            eprintln!("Could not update editor log level: {error}");
+        }
+        tracing::debug!("Editor diagnostic log filter reloaded");
         self.config.set(Arc::new(config));
         self.window_scale.set(self.config.get().ui.scale());
 
@@ -292,6 +296,7 @@ impl AppData {
     }
 
     pub fn run_app_command(&self, cmd: AppCommand) {
+        lapce_core::recent_events::record(lapce_core::recent_events::Event::AppCommand((&cmd).into()));
         match cmd {
             AppCommand::SaveApp => {
                 let db: Arc<LapceDb> = use_context().unwrap();
@@ -4176,11 +4181,16 @@ pub fn launch() {
     }
     let debug_mode = lapce_core::diagnostics::is_debug();
 
-    if !cli.wait || debug_mode {
-        logging::panic_hook();
-    }
+    let diagnostic_options = logging::startup_options();
+    let directory_error = if diagnostic_options.editor_log_directory.is_empty() { None } else {
+        Directory::set_logs_directory(diagnostic_options.editor_log_directory.clone().into()).err()
+    };
+    logging::panic_hook();
 
-    let (reload_handle, _guard) = logging::logging();
+    let (reload_handle, _guard) = logging::logging(&diagnostic_options.editor_log_level);
+    if let Some(error) = directory_error {
+        tracing::error!("Custom editor log directory unavailable, using default: {error}");
+    }
     if debug_mode {
         tracing::info!(
             "debug mode enabled; logs: {:?}, crash log: {:?}",
