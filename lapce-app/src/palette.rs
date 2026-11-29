@@ -2406,6 +2406,7 @@ mod tests {
 
     fn saved_config(name: &str, program: &str) -> RunDebugConfig {
         RunDebugConfig {
+            debug_options: Default::default(),
             ty: None,
             name: name.to_string(),
             program: program.to_string(),

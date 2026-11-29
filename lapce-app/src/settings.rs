@@ -30,7 +30,7 @@ use crate::{
     command::CommandExecuted,
     config::{
         DropdownInfo, LapceConfig, ai::AiConfig, chat::ChatConfig,
-        color::LapceColor, core::CoreConfig, editor::EditorConfig, icon::LapceIcons,
+        color::LapceColor, core::CoreConfig, debug::DebugConfig, editor::EditorConfig, icon::LapceIcons,
         terminal::TerminalConfig, ui::UIConfig,
     },
     keypress::KeyPressFocus,
@@ -181,6 +181,12 @@ impl SettingsData {
                     into_settings_map(&config.editor),
                 ),
                 (
+                    "Debug",
+                    &DebugConfig::FIELDS[..],
+                    &DebugConfig::DESCS[..],
+                    into_settings_map(&config.debug),
+                ),
+                (
                     "AI Chat",
                     &ChatConfig::FIELDS[..],
                     &ChatConfig::DESCS[..],
@@ -249,7 +255,7 @@ impl SettingsData {
                         "{kind}: {}",
                         name.replace('_', " ").to_title_case()
                     );
-                    let kind = kind.to_lowercase().replace(' ', "-");
+                    let kind = settings_row_kind(kind);
                     let filter_text = format!("{kind} {name} {desc}").to_lowercase();
                     let filter_text =
                         format!("{filter_text}{}", filter_text.replace(' ', ""));
@@ -684,6 +690,8 @@ fn settings_item_view(
             ai_download_view(settings_data.common.clone()),
             curated_models_view(settings_data.common.clone()),
         )).style(|s| s.flex_col().width_pct(100.0).flex_shrink(0.0).gap(AI_PANEL_GAP)).into_any()
+    } else if item.header && item.kind.eq_ignore_ascii_case("debug") {
+        debug_connection_view(settings_data.common.clone()).into_any()
     } else {
         empty().into_any()
     };
@@ -766,6 +774,12 @@ fn settings_item_view(
 
                             match value {
                                 Some(value) => {
+                                    if kind == "debug" {
+                                        if let Err(error) = DebugConfig::validate_setting(&field, &value) {
+                                            validation_message.set(error);
+                                            return;
+                                        }
+                                    }
                                     validation_message.set(if LapceConfig::update_file(&kind, &field, value).is_some() {
                                         String::new()
                                     } else { "Could not save setting. Check file permissions and try again.".into() });
@@ -2121,4 +2135,58 @@ fn llm_connection_view(common: Rc<CommonData>) -> impl View {
     )).style(move |s| s.flex_col().width_pct(100.0).flex_shrink(0.0).gap(AI_CARD_GAP)
         .padding(12.0).margin_bottom(16.0).border(1.0).border_radius(6.0)
         .border_color(config.get().color(LapceColor::LAPCE_BORDER)))
+}
+
+
+fn debug_connection_view(common: Rc<CommonData>) -> impl View {
+    let config = common.config;
+    let busy = create_rw_signal(false);
+    let status = create_rw_signal(String::from("No connection test run. Settings apply to new sessions."));
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    let result = floem::ext_event::create_signal_from_channel(rx);
+    create_effect(move |_| {
+        if let Some(message) = result.get() { status.set(message); busy.set(false); }
+    });
+    stack((
+        label(|| "PHP / Xdebug uses the existing DAP adapter. Configure PHP xdebug.client_host and xdebug.client_port to reach this listener; an available port is not proof of a PHP handshake.".to_string())
+            .style(|s| s.max_width_pct(100.0).text_overflow(floem::style::TextOverflow::Wrap)),
+        label(|| "Test Xdebug listener address".to_string()).keyboard_navigable()
+            .on_click_stop(move |_| {
+                if busy.get_untracked() { return; }
+                let options = config.get_untracked().debug.options();
+                if let Err(error) = options.validate() { status.set(error); return; }
+                let Ok(ip) = options.xdebug_host.parse::<std::net::IpAddr>() else {
+                    status.set("Listener test requires a numeric local IP address (for example 127.0.0.1 or ::1). No connection attempted.".into());
+                    return;
+                };
+                busy.set(true);
+                status.set("Checking local listener address...".into());
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let address = std::net::SocketAddr::new(ip, options.xdebug_port as u16);
+                    let message = match std::net::TcpListener::bind(address) {
+                        Ok(listener) => { drop(listener); format!("Listener address {address} is available. Test socket closed. Start a PHP debug session to verify Xdebug connects.") },
+                        Err(error) => format!("Cannot listen on {address}: {error}. An active debug session may already own this port."),
+                    };
+                    let _ = tx.send(message);
+                });
+            }).style(move |s| ai_button_style(s, config)),
+        label(move || status.get()).style(|s| s.max_width_pct(100.0).text_overflow(floem::style::TextOverflow::Wrap)),
+        label(|| format!("Debug adapter errors and output use the editor log: {}", lapce_core::directory::Directory::logs_directory().map(|p| p.display().to_string()).unwrap_or_else(|| "unavailable".into())))
+            .style(|s| s.max_width_pct(100.0).text_overflow(floem::style::TextOverflow::Wrap)),
+    )).style(|s| s.flex_col().gap(10.0).padding_vert(12.0).width_pct(100.0))
+}
+
+
+fn settings_row_kind(section: &str) -> String {
+    section.to_lowercase().replace(' ', "-")
+}
+#[cfg(test)]
+mod debug_settings_row_tests {
+    #[test]
+    fn debug_field_row_uses_persistence_table_kind() {
+        assert_eq!(super::settings_row_kind("Debug"), "debug");
+        let source = include_str!("settings.rs");
+        assert!(source.contains("let kind = settings_row_kind(kind);"));
+    }
 }

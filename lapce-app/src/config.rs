@@ -35,6 +35,7 @@ pub mod chat;
 pub mod color;
 pub mod color_theme;
 pub mod core;
+pub mod debug;
 pub mod editor;
 pub mod icon;
 pub mod icon_theme;
@@ -101,6 +102,8 @@ pub struct LapceConfig {
     pub core: CoreConfig,
     pub ui: UIConfig,
     pub editor: EditorConfig,
+    #[serde(default)]
+    pub debug: debug::DebugConfig,
     #[serde(default)]
     pub ai_autocomplete: ai::AiConfig,
     #[serde(default)]
@@ -1132,6 +1135,7 @@ impl LapceConfig {
         key: &str,
         value: toml_edit::Value,
     ) -> Option<()> {
+        if parent == "debug" { debug::DebugConfig::validate_setting(key, &value).ok()?; }
         // TODO: This is a hack to fix the fact that terminal default profile is saved in a
         // different manner than other fields. As it is per-operating-system.
         // Thus we have to instead set the terminal.default-profile.{OS}

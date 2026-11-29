@@ -1854,6 +1854,7 @@ impl WindowTabData {
                         };
 
                         let config = RunDebugConfig {
+                            debug_options: Default::default(),
                             ty: None,
                             name,
                             program,
@@ -3631,6 +3632,7 @@ impl WindowTabData {
         match crate::test_runner::plan(&root, &path, &text, line) {
             Ok(run) => {
                 let config = RunDebugConfig {
+                    debug_options: Default::default(),
                     ty: None,
                     name: run.name,
                     program: run.program,
@@ -3664,6 +3666,18 @@ impl WindowTabData {
                 self.run_in_terminal(cx, mode, config, false);
             }
             RunDebugMode::Debug => {
+                let options = self.common.config.get_untracked().debug.options();
+                if !options.enabled || (config.ty.as_deref() == Some("php") && !options.xdebug_enabled) {
+                    self.show_alert("Debugging disabled".into(), "Enable debugging in Settings > Debug before starting a session.".into(), Vec::new());
+                    return;
+                }
+                if let Err(error) = options.validate() {
+                    self.show_alert("Invalid Debug settings".into(), error, Vec::new());
+                    return;
+                }
+                let mut configured = config.clone();
+                configured.debug_options = options.clone();
+                let config = &configured;
                 if config.prelaunch.is_some() {
                     self.run_in_terminal(cx, mode, config, false);
                 } else {
@@ -3672,7 +3686,7 @@ impl WindowTabData {
                         self.terminal.debug.source_breakpoints(),
                     )
                 };
-                if !self.panel.is_panel_visible(&PanelKind::Debug) {
+                if options.console_visible && !self.panel.is_panel_visible(&PanelKind::Debug) {
                     self.panel.show_panel(&PanelKind::Debug);
                 }
             }

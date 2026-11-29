@@ -329,6 +329,7 @@ pub fn launch_arguments(
 
 fn php_config(name: &str, program: &str, args: &[&str], env: &[(&str, &str)]) -> RunDebugConfig {
     RunDebugConfig {
+        debug_options: Default::default(),
         ty: Some(PHP_DEBUG_TYPE.to_string()),
         name: name.to_string(),
         program: program.to_string(),
@@ -451,7 +452,14 @@ fn toml_str(s: &str) -> String {
 /// generic keys `name`/`type`/`request` are owned by the generic arguments
 /// and stripped here so the merge cannot clobber the session name.
 fn php_extra_arguments(root: &Path, config: &RunDebugConfig) -> Option<Value> {
-    let mut extra = launch_arguments(root, detect_layout(root), None, DEFAULT_XDEBUG_PORT);
+    let options = &config.debug_options;
+    if options.validate().is_err() { return None; }
+    let mut extra = launch_arguments(root, detect_layout(root), None, options.xdebug_port as u16);
+    extra["hostname"] = json!(options.xdebug_host);
+    extra["stopOnEntry"] = json!(options.stop_on_entry);
+    extra["log"] = json!(options.log_protocol);
+    let mappings = options.mappings().ok()?;
+    if !mappings.is_empty() { extra["pathMappings"] = json!(mappings); }
     if let Some(map) = extra.as_object_mut() {
         map.remove("name");
         map.remove("type");
@@ -543,25 +551,43 @@ pub fn php_adapter_resolver(
             );
             return None;
         };
-        match launch_spec(auto_install) {
-            Ok(spec) => {
-                let adapter_env = spec.env.clone();
-                let server = spec.into_dap_server(None);
-                Some(crate::dap::AdapterSpec {
-                    env: adapter_env,
-                    request: crate::dap::RequestKind::Launch,
-                    extra_arguments: Some(php_extra_arguments(&root, config)?),
-                    ..crate::dap::AdapterSpec::from_dap_server(
-                        server,
-                        PHP_DEBUG_TYPE.to_string(),
-                    )
-                })
-            }
-            Err(err) => {
-                tracing::warn!(target: "dap", "PHP debug adapter unavailable: {err:#}");
-                None
-            }
+        if !config.debug_options.enabled || !config.debug_options.xdebug_enabled {
+            tracing::warn!(target: "dap", "PHP debugging disabled in Debug settings");
+            return None;
         }
+        let mut adapter = if config.debug_options.adapter_command.is_empty() {
+            match launch_spec(auto_install && config.debug_options.auto_install_adapter) {
+                Ok(spec) => {
+                    let adapter_env = spec.env.clone();
+                    let server = spec.into_dap_server(None);
+                    crate::dap::AdapterSpec {
+                        env: adapter_env,
+                        ..crate::dap::AdapterSpec::from_dap_server(server, PHP_DEBUG_TYPE.to_string())
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(target: "dap", "PHP debug adapter unavailable: {err:#}");
+                    return None;
+                }
+            }
+        } else {
+            let command = &config.debug_options.adapter_command;
+            if !std::path::Path::new(command).is_absolute() {
+                tracing::warn!(target: "dap", "Debug adapter command must be an absolute executable path");
+                return None;
+            }
+            // AdapterSpec.env is intentionally empty for custom executables:
+            // they inherit the proxy environment, without managed Node flags.
+            // Custom executable owns its runtime environment. Debuggee env
+            // still goes through generic launch args, never adapter env.
+            crate::dap::AdapterSpec {
+                program: command.clone(), args: vec![], cwd: Some(root.clone()),
+                adapter_id: PHP_DEBUG_TYPE.into(), ..Default::default()
+            }
+        };
+        adapter.request = crate::dap::RequestKind::Launch;
+        adapter.extra_arguments = Some(php_extra_arguments(&root, config)?);
+        Some(adapter)
     }
 }
 
@@ -714,6 +740,7 @@ mod tests {
 
     fn resolver_config(ty: &str, cwd: Option<&str>) -> RunDebugConfig {
         RunDebugConfig {
+            debug_options: Default::default(),
             ty: Some(ty.to_string()),
             name: format!("{ty} session"),
             program: String::new(),
@@ -833,4 +860,35 @@ mod tests {
         }
     }
 
+}
+
+#[cfg(test)]
+mod settings_launch_tests {
+    use super::*;
+    #[test]
+    fn debug_settings_feed_real_php_launch_arguments() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = php_config("listen", "", &[], &[]);
+        config.debug_options.xdebug_host = "::1".into();
+        config.debug_options.xdebug_port = 9011;
+        config.debug_options.stop_on_entry = true;
+        config.debug_options.log_protocol = true;
+        config.debug_options.path_mappings = r#"{"/srv":"/local"}"#.into();
+        let args = php_extra_arguments(root.path(), &config).unwrap();
+        assert_eq!(args["port"], 9011);
+        assert_eq!(args["hostname"], "::1");
+        assert_eq!(args["stopOnEntry"], true);
+        assert_eq!(args["log"], true);
+        assert_eq!(args["pathMappings"]["/srv"], "/local");
+        assert!(args.get("program").is_none());
+        config.debug_options.xdebug_port = -1;
+        assert!(php_extra_arguments(root.path(), &config).is_none());
+    }
+    #[test]
+    fn disabled_php_settings_do_not_resolve_adapter() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = php_config("listen", "", &[], &[]);
+        config.debug_options.xdebug_enabled = false;
+        assert!(php_adapter_resolver(Some(root.path().into()), false)(&config).is_none());
+    }
 }

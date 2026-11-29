@@ -1,0 +1,73 @@
+//! Debug settings use the existing settings persistence and DAP session path.
+use serde::{Deserialize, Serialize};
+use structdesc::FieldNames;
+#[derive(FieldNames, Debug, Clone, Deserialize, Serialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct DebugConfig {
+    #[field_names(desc = "Enable debugging. Existing sessions are not stopped when disabled.")]
+    pub enabled: bool,
+    #[field_names(desc = "Enable PHP/Xdebug through the managed PHP debug adapter.")]
+    pub xdebug_enabled: bool,
+    #[field_names(desc = "Address the PHP debug adapter listens on. Must match xdebug.client_host; loopback is safest.")]
+    pub xdebug_host: String,
+    #[field_names(desc = "PHP debug adapter listen port. Must match xdebug.client_port (1-65535).")]
+    pub xdebug_port: i64,
+    #[field_names(desc = "Pause PHP scripts on entry.")]
+    pub stop_on_entry: bool,
+    #[field_names(desc = "Send source breakpoints to new debug sessions.")]
+    pub breakpoints_enabled: bool,
+    #[field_names(desc = "Show the Debug panel when starting a session.")]
+    pub console_visible: bool,
+    #[field_names(desc = "Comma-separated exception filter IDs supported by the adapter. Empty uses adapter defaults.")]
+    pub exception_filters: String,
+    #[field_names(desc = "JSON object mapping server paths to local paths, for example {\"/var/www\":\"/home/me/app\"}. Empty object uses workspace detection.")]
+    pub path_mappings: String,
+    #[field_names(desc = "Optional absolute PHP debug adapter executable. Empty uses the managed Node.js adapter. No shell arguments.")]
+    pub adapter_command: String,
+    #[field_names(desc = "Allow downloading the pinned PHP debug adapter on first use.")]
+    pub auto_install_adapter: bool,
+    #[field_names(desc = "Enable PHP debug adapter protocol logging for new sessions. May include source paths and values.")]
+    pub log_protocol: bool,
+    #[field_names(desc = "Stepping granularity: statement, line or instruction (adapter support required).")]
+    pub step_granularity: String,
+}
+impl Default for DebugConfig {
+    fn default() -> Self {
+        serde_json::from_value(serde_json::to_value(lapce_rpc::debug::DebugOptions::default()).unwrap()).unwrap()
+    }
+}
+impl DebugConfig {
+    pub fn options(&self) -> lapce_rpc::debug::DebugOptions {
+        serde_json::from_value(serde_json::to_value(self).unwrap()).unwrap()
+    }
+    // Settings rows display this specific error before update_file. Other
+    // persistence callers only receive None and must not report I/O-only causes.
+    pub fn validate_setting(key: &str, value: &toml_edit::Value) -> Result<(), String> {
+        let mut data = serde_json::to_value(Self::default()).unwrap();
+        if data.get(key).is_none() { return Err(format!("Unknown Debug setting: {key}")); }
+        data[key] = match value {
+            toml_edit::Value::String(v) => serde_json::Value::String(v.value().clone()),
+            toml_edit::Value::Integer(v) => serde_json::json!(v.value()),
+            toml_edit::Value::Boolean(v) => serde_json::json!(v.value()),
+            _ => return Err("Unsupported Debug setting value".into()),
+        };
+        let options: lapce_rpc::debug::DebugOptions = serde_json::from_value(data).map_err(|e| e.to_string())?;
+        options.validate()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn debug_settings_persist_as_toml_and_validate_before_save() {
+        let settings = DebugConfig::default();
+        let text = toml::to_string(&settings).unwrap();
+        let loaded: DebugConfig = toml::from_str(&text).unwrap();
+        assert_eq!(loaded.options(), settings.options());
+        assert!(DebugConfig::validate_setting("xdebug-port", &toml_edit::Value::from(0_i64)).is_err());
+        assert!(DebugConfig::validate_setting("xdebug-port", &toml_edit::Value::from(9005_i64)).is_ok());
+        assert!(DebugConfig::validate_setting("path-mappings", &toml_edit::Value::from("[]")).is_err());
+        assert!(DebugConfig::validate_setting("unknown", &toml_edit::Value::from(true)).is_err());
+    }
+}

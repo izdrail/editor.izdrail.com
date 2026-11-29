@@ -45,6 +45,8 @@ pub struct RunDebugProgram {
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub struct RunDebugConfig {
+    #[serde(default)]
+    pub debug_options: crate::debug::DebugOptions,
     #[serde(rename = "type")]
     pub ty: Option<String>,
     pub name: String,

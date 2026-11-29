@@ -30,6 +30,7 @@ fn read_json(path: &Path) -> Option<Value> {
 
 fn config(name: String, program: &str, args: &[&str]) -> RunDebugConfig {
     RunDebugConfig {
+        debug_options: Default::default(),
         ty: None,
         name,
         program: program.to_string(),

@@ -66,6 +66,13 @@ jobs:
         run: |
           mkdir -p scripts/fixtures/laravel/bootstrap/cache scripts/fixtures/laravel/storage/framework/{views,cache,sessions} scripts/fixtures/laravel/storage/logs
           composer install --working-dir=scripts/fixtures/laravel --no-interaction --prefer-dist --no-progress
+      - name: Check and lint debug integration
+        run: |
+          # Use the toolchain installed by this job, never a second hardcoded version.
+          rustup component add clippy
+          cargo check --locked -p lapce-app -p lapce-proxy -p lapce-rpc
+          cargo clippy --locked -p lapce-app -p lapce-proxy -p lapce-rpc --no-deps
+
       - name: Lexer, focused and full workspace tests
         run: bash scripts/test-linux-hosted.sh
       - name: Upload test logs
@@ -164,6 +171,12 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: 1
           WGPU_BACKEND: vulkan
         run: python3 scripts/qa/startup-soak-hosted.py target/release/gravity target/gui-acceptance
+
+      - name: Verify Debug settings persistence and validation
+        env:
+          LIBGL_ALWAYS_SOFTWARE: 1
+          WGPU_BACKEND: vulkan
+        run: python3 scripts/qa/debug-settings-hosted.py target/release/gravity target/gui-acceptance
 
       - name: Capture composer keyboard states
         env:

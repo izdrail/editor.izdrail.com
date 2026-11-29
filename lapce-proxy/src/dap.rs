@@ -609,7 +609,20 @@ impl Session {
             }
         }
 
+        let filters = self.config.debug_options.filters();
+        if !filters.is_empty() {
+            let supported = self.capabilities().exception_breakpoint_filters.unwrap_or_default();
+            let filters: Vec<_> = filters.into_iter().filter(|filter| {
+                let known = supported.iter().any(|entry| &entry.filter == filter);
+                if !known { self.core.log(LogLevel::Warn, format!("Ignoring unsupported Debug exception filter: {filter}"), Some("dap".into())); }
+                known
+            }).collect();
+            if !filters.is_empty() {
+                self.transport.request_raw("setExceptionBreakpoints", Some(json!({"filters": filters})), REQUEST_TIMEOUT)?;
+            }
+        }
         for (path, lines) in breakpoints {
+            if !self.config.debug_options.breakpoints_enabled { continue; }
             self.set_breakpoints(path, lines.clone())
                 .with_context(|| format!("setBreakpoints {}", path.display()))?;
         }
@@ -644,7 +657,7 @@ impl Session {
                     path: Some(path.to_path_buf()),
                     ..Default::default()
                 },
-                breakpoints: Some(breakpoints),
+                breakpoints: Some(if self.config.debug_options.breakpoints_enabled { breakpoints } else { Vec::new() }),
                 source_modified: None,
             },
         )?;
@@ -724,7 +737,7 @@ impl Session {
         self.transport
             .request::<dap_types::Next>(dap_types::NextArguments {
                 thread_id,
-                granularity: None,
+                granularity: if self.capabilities().supports_stepping_granularity == Some(true) { Some(self.config.debug_options.step_granularity.clone()) } else { None },
             })
     }
 
@@ -733,7 +746,7 @@ impl Session {
             .request::<dap_types::StepIn>(dap_types::StepInArguments {
                 thread_id,
                 target_id: None,
-                granularity: None,
+                granularity: if self.capabilities().supports_stepping_granularity == Some(true) { Some(self.config.debug_options.step_granularity.clone()) } else { None },
             })
     }
 
@@ -741,7 +754,7 @@ impl Session {
         self.transport
             .request::<dap_types::StepOut>(dap_types::StepOutArguments {
                 thread_id,
-                granularity: None,
+                granularity: if self.capabilities().supports_stepping_granularity == Some(true) { Some(self.config.debug_options.step_granularity.clone()) } else { None },
             })
     }
 
@@ -1144,6 +1157,11 @@ fn start_session(
         if starts.lock().get(&dap_id) != Some(&generation) {
             return;
         }
+        if !config.debug_options.enabled || config.debug_options.validate().is_err() {
+            core.log(LogLevel::Error, "Debugging disabled or invalid Debug settings".into(), Some("dap".into()));
+            starts.lock().remove(&dap_id);
+            return;
+        }
         let Some(mut spec) = resolver(&config) else {
             core.log(
                 LogLevel::Error,
@@ -1436,6 +1454,7 @@ mod tests {
     #[test]
     fn launch_arguments_merge_adapter_extras() {
         let config = RunDebugConfig {
+            debug_options: Default::default(),
             ty: Some("php".into()),
             name: "run".into(),
             program: "index.php".into(),
@@ -1478,6 +1497,7 @@ mod tests {
 
     fn mock_config(program: &str) -> RunDebugConfig {
         RunDebugConfig {
+            debug_options: Default::default(),
             ty: Some("mock".into()),
             name: "mock".into(),
             program: program.into(),

@@ -80,6 +80,7 @@ impl CodeLensData {
                     .extend(cargo_args.args.executable_args);
             }
             Some(RunDebugConfig {
+                debug_options: Default::default(),
                 ty: None,
                 name: cargo_args.label,
                 program: cargo_args.kind,
