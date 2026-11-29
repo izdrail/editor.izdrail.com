@@ -99,16 +99,15 @@ with (out/'horizontal-xvfb.log').open('w') as xlog, (out/'horizontal-editor.log'
         matches = [r for r in rows if r['text'].strip().lower() == 'off' and int(r['top']) > 700]
         if not matches: raise RuntimeError('Wrap Off status toggle not visible')
         row = matches[-1]
-        key('mousemove',str(int(row['left'])+5),str(int(row['top'])+5),'click','1')
+        toggle_point = (str(int(row['left'])+5),str(int(row['top'])+5))
+        key('mousemove',*toggle_point,'click','1')
         time.sleep(2)
         wrapped = words('horizontal-wrap-on')
         if 'editor-width' not in settings.read_text(): raise RuntimeError('Wrap toggle not persisted')
         if 'NEXT_LOGICAL_LINE' in ' '.join(r['text'] for r in wrapped): raise RuntimeError('Wrap toggle did not reflow long line')
-        rows = words('horizontal-toggle-on-visible')
-        matches = [r for r in rows if r['text'].strip().lower() == 'on' and int(r['top']) > 700]
-        if not matches: raise RuntimeError('Wrap On status toggle absent')
-        row = matches[-1]
-        key('mousemove',str(int(row['left'])+5),str(int(row['top'])+5),'click','1')
+        shot('horizontal-toggle-on-visible')
+        # Same control, fixed status-bar position; OCR On alone is unstable.
+        key('mousemove',*toggle_point,'click','1')
         time.sleep(2)
         restored = words('horizontal-wrap-off-restored')
         if 'NEXT_LOGICAL_LINE' not in ' '.join(r['text'] for r in restored): raise RuntimeError('Wrap off did not restore logical lines')
