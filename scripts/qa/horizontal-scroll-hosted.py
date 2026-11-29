@@ -30,14 +30,18 @@ def words(name):
     # Dark-theme small text is missed by default page segmentation. Preserve
     # original screenshot, OCR an enlarged light-background derivative.
     image = Image.open(path).convert('RGB')
-    enhanced = ImageEnhance.Contrast(ImageOps.invert(image).convert('L')).enhance(2)
-    ocr = out / (name + '-ocr.png')
-    enhanced.resize((image.width * 2, image.height * 2)).save(ocr)
-    text = subprocess.run(['tesseract', str(ocr), 'stdout', '--psm', '11', 'tsv'], capture_output=True, text=True, check=True, timeout=20).stdout
-    rows = list(csv.DictReader(io.StringIO(text), delimiter='\t'))
-    for row in rows:
-        for field in ['left', 'top', 'width', 'height']:
-            row[field] = str(int(row[field]) // 2)
+    rows = []
+    # Crop independently: whole-screen OCR drops tiny code lines in sparse UI.
+    for index, box in enumerate([(245,85,1450,180), (900,865,1443,900)]):
+        crop = image.crop(box)
+        crop = ImageEnhance.Contrast(ImageOps.invert(crop).convert('L')).enhance(2)
+        ocr = out / (name + f'-crop{index}-ocr.png')
+        crop.resize((crop.width*3,crop.height*3)).save(ocr)
+        text = subprocess.run(['tesseract',str(ocr),'stdout','--psm','6','tsv'],capture_output=True,text=True,check=True,timeout=20).stdout
+        for row in csv.DictReader(io.StringIO(text),delimiter='\t'):
+            for field in ['left','top','width','height']:
+                row[field] = str(int(row[field])//3 + (box[0] if field=='left' else box[1] if field=='top' else 0))
+            rows.append(row)
     return rows
 
 def click_word(target, name):

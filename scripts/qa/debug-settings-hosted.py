@@ -66,7 +66,15 @@ def search_settings(term):
     else:
         # Restored settings tabs do not focus search. Discover its placeholder,
         # or reuse the field position already verified on the first launch.
-        rows = words('debug-settings-search-before-focus')
+        path = shot('debug-settings-search-before-focus')
+        image = Image.open(path).convert('RGB').crop((475,85,1000,115))
+        ocr = out/'debug-settings-search-placeholder-ocr.png'
+        ImageOps.invert(image).resize((1575,90)).save(ocr)
+        text = subprocess.run(['tesseract',str(ocr),'stdout','--psm','6','tsv'],capture_output=True,text=True,check=True,timeout=20).stdout
+        rows = list(csv.DictReader(io.StringIO(text),delimiter='\t'))
+        for row in rows:
+            row['left'] = str(int(row['left'])//3+475)
+            row['top'] = str(int(row['top'])//3+85)
         matches = [r for r in rows if r['text'].strip().lower() == 'search'
                    and int(r['top']) < 140 and int(r['left']) > 350]
         if matches:
