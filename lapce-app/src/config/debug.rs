@@ -33,7 +33,22 @@ pub struct DebugConfig {
 }
 impl Default for DebugConfig {
     fn default() -> Self {
-        serde_json::from_value(serde_json::to_value(lapce_rpc::debug::DebugOptions::default()).unwrap()).unwrap()
+        let options = lapce_rpc::debug::DebugOptions::default();
+        Self {
+            enabled: options.enabled,
+            xdebug_enabled: options.xdebug_enabled,
+            xdebug_host: options.xdebug_host,
+            xdebug_port: options.xdebug_port,
+            stop_on_entry: options.stop_on_entry,
+            breakpoints_enabled: options.breakpoints_enabled,
+            console_visible: options.console_visible,
+            exception_filters: options.exception_filters,
+            path_mappings: options.path_mappings,
+            adapter_command: options.adapter_command,
+            auto_install_adapter: options.auto_install_adapter,
+            log_protocol: options.log_protocol,
+            step_granularity: options.step_granularity,
+        }
     }
 }
 impl DebugConfig {
@@ -62,6 +77,15 @@ mod tests {
     #[test]
     fn debug_settings_persist_as_toml_and_validate_before_save() {
         let settings = DebugConfig::default();
+        let empty: DebugConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.options(), settings.options());
+        let empty_toml: DebugConfig = toml::from_str("").unwrap();
+        assert_eq!(empty_toml.options(), settings.options());
+        #[derive(serde::Deserialize)]
+        struct Table { debug: DebugConfig }
+        let partial: Table = toml::from_str("[debug]\nxdebug-port = 9017\n").unwrap();
+        assert_eq!(partial.debug.xdebug_port, 9017);
+        assert_eq!(partial.debug.xdebug_host, settings.xdebug_host);
         let text = toml::to_string(&settings).unwrap();
         let loaded: DebugConfig = toml::from_str(&text).unwrap();
         assert_eq!(loaded.options(), settings.options());
