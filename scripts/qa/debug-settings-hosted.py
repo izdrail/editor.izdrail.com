@@ -48,16 +48,21 @@ def click_word(target, name):
 search_point = None
 def search_settings(term):
     global search_point
-    if search_point is None:
-        matches = [r for r in words('debug-settings-search-target') if r['text'].strip().lower() == 'search']
-        if not matches:
-            raise RuntimeError('Search Settings placeholder absent')
-        row = matches[0]
-        search_point = (str(int(row['left'])+5), str(int(row['top'])+5))
-    key('mousemove', *search_point, 'click', '1')
+    if search_point is not None:
+        key('mousemove', *search_point, 'click', '1')
+    # Open Settings focuses its search field; focused empty input hides its
+    # placeholder, so do not require OCR of a non-rendered placeholder.
     key('key', 'ctrl+a')
     key('type', '--clearmodifiers', term)
     time.sleep(1)
+    if search_point is None:
+        matches = [r for r in words('debug-settings-search-filled')
+                   if r['text'].strip().lower() == term.lower()
+                   and int(r['top']) < 120 and int(r['left']) > 350]
+        if not matches:
+            raise RuntimeError('Focused settings search did not render filter')
+        row = matches[0]
+        search_point = (str(int(row['left'])+5), str(int(row['top'])+5))
 
 def open_settings():
     key('key', 'F1')
