@@ -71,6 +71,11 @@ pub struct StickyHeaderInfo {
     pub y_diff: f64,
 }
 
+pub(crate) fn code_wrap_applies(content: &DocContent, language: lapce_core::language::LapceLanguage) -> bool {
+    content.is_file() && !matches!(language,
+        lapce_core::language::LapceLanguage::Markdown | lapce_core::language::LapceLanguage::MarkdownInline)
+}
+
 fn editor_wrap(config: &LapceConfig) -> WrapMethod {
     /// Minimum width that we'll allow the view to be wrapped at.
     const MIN_WRAPPED_WIDTH: f32 = 100.0;
@@ -88,6 +93,7 @@ pub fn editor_style(
     config: ReadSignal<Arc<LapceConfig>>,
     doc: DocSignal,
     s: Style,
+    is_diff: bool,
 ) -> Style {
     let config = config.get();
     let doc = doc.get();
@@ -126,11 +132,13 @@ pub fn editor_style(
         config.editor.modal_mode_relative_line_numbers,
     )
     .set(SmartTab, config.editor.smart_tab)
-    .set(WrapProp, if doc.content.with(|content| matches!(content,
+    .set(WrapProp, if is_diff { WrapMethod::EditorWidth } else if doc.content.with(|content| matches!(content,
         crate::doc::DocContent::Scratch { name, read_only: true, .. }
             if name.starts_with("Agent proposal before (read-only): ")
                 || name.starts_with("Agent proposal proposed (read-only): ")
-    )) { WrapMethod::None } else { editor_wrap(&config) })
+    )) { WrapMethod::None } else if doc.content.with(|content| code_wrap_applies(content, doc.syntax().get().language)) {
+        editor_wrap(&config)
+    } else { WrapMethod::EditorWidth })
     .set(
         CursorSurroundingLines,
         config.editor.cursor_surrounding_lines,
@@ -336,7 +344,7 @@ pub fn editor_view(
         EventPropagation::Stop
     })
     .class(EditorViewClass)
-    .style(move |s| editor_style(config, doc, s))
+    .style(move |s| editor_style(config, doc, s, !view_kind.with(|kind| kind.is_normal())))
 }
 
 impl EditorView {
@@ -2287,6 +2295,16 @@ fn editor_content(
     })
     .scroll_to(move || scroll_to.get().map(|s| s.to_point()))
     .scroll_delta(move || scroll_delta.get())
+    .on_event(EventListener::PointerWheel, move |event| {
+        if let Event::PointerWheel(pointer) = event {
+            if let Some(delta) = shifted_horizontal_delta(pointer.delta, pointer.modifiers.shift()) {
+                e_data.get_untracked().scroll_delta().set(delta);
+                return EventPropagation::Stop;
+            }
+        }
+        EventPropagation::Continue
+    })
+    .scroll_style(|s| s.hide_bars(false))
     .ensure_visible(move || {
         let e_data = e_data.get_untracked();
         let cursor = cursor.get();
@@ -2806,4 +2824,33 @@ pub fn changes_colors_all(
     }
 
     colors
+}
+
+
+// Convert only vertical Shift+wheel. Native trackpad horizontal deltas stay intact.
+fn shifted_horizontal_delta(delta: floem::kurbo::Vec2, shift: bool) -> Option<floem::kurbo::Vec2> {
+    (shift && delta.x == 0.0 && delta.y != 0.0).then(|| floem::kurbo::Vec2::new(delta.y, 0.0))
+}
+#[cfg(test)]
+mod horizontal_scroll_tests {
+    use super::shifted_horizontal_delta;
+    use floem::kurbo::Vec2;
+    #[test]
+    fn code_only_wrap_scope_excludes_local_prose_and_history() {
+        use crate::doc::DocContent;
+        use lapce_core::language::LapceLanguage;
+        let file = DocContent::File { path: "fixture.php".into(), read_only: false };
+        assert!(super::code_wrap_applies(&file, LapceLanguage::Php));
+        assert!(!super::code_wrap_applies(&DocContent::Local, LapceLanguage::Php));
+        assert!(!super::code_wrap_applies(&file, LapceLanguage::Markdown));
+        assert!(super::code_wrap_applies(&file, LapceLanguage::PlainText));
+    }
+    #[test]
+    fn shift_wheel_maps_only_pure_vertical_delta_and_preserves_direction() {
+        assert_eq!(shifted_horizontal_delta(Vec2::new(0.0, 40.0), true), Some(Vec2::new(40.0, 0.0)));
+        assert_eq!(shifted_horizontal_delta(Vec2::new(0.0, -40.0), true), Some(Vec2::new(-40.0, 0.0)));
+        assert_eq!(shifted_horizontal_delta(Vec2::new(0.0, 40.0), false), None);
+        assert_eq!(shifted_horizontal_delta(Vec2::new(20.0, 0.0), true), None);
+        assert_eq!(shifted_horizontal_delta(Vec2::new(20.0, 40.0), true), None);
+    }
 }

@@ -25,10 +25,10 @@ pub enum ClickMode {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub enum WrapStyle {
-    /// No wrapping
+    /// No wrapping, horizontal scrolling for long code lines
+    #[default]
     None,
     /// Wrap at the editor width
-    #[default]
     EditorWidth,
     // /// Wrap at the wrap-column
     // WrapColumn,
@@ -36,6 +36,10 @@ pub enum WrapStyle {
     WrapWidth,
 }
 impl WrapStyle {
+    pub fn toggled(self) -> Self {
+        if self == Self::None { Self::EditorWidth } else { Self::None }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             WrapStyle::None => "none",
@@ -96,7 +100,7 @@ pub struct EditorConfig {
         desc = "Set the minimum number of visible lines above and below the cursor"
     )]
     pub cursor_surrounding_lines: usize,
-    #[field_names(desc = "The kind of wrapping to perform")]
+    #[field_names(desc = "Wrapping for code file editors (global). Prose, diff views and inputs keep wrapping.")]
     pub wrap_style: WrapStyle,
     // #[field_names(desc = "The number of columns to wrap at")]
     // pub wrap_column: usize,
@@ -354,6 +358,25 @@ mod smart_pairing_settings_tests {
     fn defaults() -> EditorConfig {
         let value: toml::Value = toml::from_str(include_str!("../../../defaults/settings.toml")).unwrap();
         value.get("editor").unwrap().clone().try_into().unwrap()
+    }
+    #[test]
+    fn long_code_lines_default_to_horizontal_scroll_and_wrap_toggle_roundtrips() {
+        assert_eq!(WrapStyle::default(), WrapStyle::None);
+        assert_eq!(defaults().wrap_style, WrapStyle::None);
+        assert_eq!(WrapStyle::None.toggled(), WrapStyle::EditorWidth);
+        assert_eq!(WrapStyle::EditorWidth.toggled(), WrapStyle::None);
+        assert_eq!(WrapStyle::WrapWidth.toggled(), WrapStyle::None);
+        let mut config = defaults();
+        config.wrap_style = config.wrap_style.toggled();
+        let restored: EditorConfig = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
+        assert_eq!(restored.wrap_style, WrapStyle::EditorWidth);
+        let merged = config::Config::builder()
+            .add_source(config::File::from_str(include_str!("../../../defaults/settings.toml"), config::FileFormat::Toml))
+            .add_source(config::File::from_str("[editor]\nwrap-style = 'editor-width'", config::FileFormat::Toml))
+            .build().unwrap();
+        let existing: EditorConfig = merged.get("editor").unwrap();
+        assert_eq!(existing.wrap_style, WrapStyle::EditorWidth);
+        assert_eq!(existing.wrap_style.toggled().as_str(), "none");
     }
     #[test]
     fn smart_pairing_settings_roundtrip_and_master_switch() {

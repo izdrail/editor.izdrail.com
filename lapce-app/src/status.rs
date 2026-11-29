@@ -10,7 +10,7 @@ use floem::{
         Memo, ReadSignal, RwSignal, SignalGet, SignalUpdate, SignalWith, create_memo,
     },
     style::{AlignItems, CursorStyle, Display},
-    views::{Decorators, dyn_stack, label, stack, svg},
+    views::{Decorators, dyn_stack, label, stack, svg, tooltip::TooltipExt},
 };
 use indexmap::IndexMap;
 use lapce_core::mode::{Mode, VisualMode};
@@ -554,7 +554,27 @@ pub fn status(
                 s.border_left(1.0)
                     .border_color(config.get().color(LapceColor::LAPCE_BORDER))
             });
-            (cursor_info, line_ending_info, language_info)
+            let wrap_tab = window_tab_data.clone();
+            let wrap_info = status_text(
+                config, editor, palette_status, keyboard_focus,
+                move || if config.get().editor.wrap_style == crate::config::editor::WrapStyle::None {
+                    "Wrap: Off"
+                } else { "Wrap: On" },
+            ).on_click_stop(move |_| {
+                let next = config.get_untracked().editor.wrap_style.toggled();
+                if LapceConfig::update_file("editor", "wrap-style", toml_edit::Value::from(next.as_str())).is_none() {
+                    tracing::error!("Could not persist editor wrap toggle");
+                    wrap_tab.show_alert("Wrap setting not saved".into(), "Could not write settings.toml. The global code-wrap setting was not changed.".into(), Vec::new());
+                }
+            }).style(move |s| {
+                let code = editor.get().is_some_and(|editor| editor.kind.with(|kind| kind.is_normal()) && {
+                    let doc = editor.doc_signal().get();
+                    doc.content.with(|content| crate::editor::view::code_wrap_applies(content, doc.syntax().get().language))
+                });
+                s.border_left(1.0).border_color(config.get().color(LapceColor::LAPCE_BORDER))
+                    .apply_if(!code, |s| s.hide())
+            }).tooltip(|| "Toggle wrapping for all code editors (saved globally)");
+            (cursor_info, wrap_info, line_ending_info, language_info)
         })
         .style(|s| {
             s.height_pct(100.0)

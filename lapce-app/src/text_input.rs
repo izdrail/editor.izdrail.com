@@ -234,7 +234,7 @@ fn text_input_full<T: KeyPressFocus + 'static>(
         style: Default::default(),
     }
     .style(move |s| {
-        editor_style(config, doc, s)
+        editor_style(config, doc, s, false)
             .cursor(CursorStyle::Text)
             .padding_horiz(10.0)
             .padding_vert(6.0)
