@@ -12,9 +12,35 @@
 </div>
 <br/>
 
-Gravity Editor (editor.izdrail.com) is a native code editor written in Rust with a [Floem](https://github.com/lapce/floem) UI and [wgpu](https://github.com/gfx-rs/wgpu) rendering. It is a derivative of [Lapce](https://github.com/lapce/lapce) (Apache License 2.0, copyright the Lapce contributors), with its own highlighting engine, language server client, WASI plugin host, VS Code extension import and keymap presets. Debugging (DAP) is not part of this editor. The Lapce name remains only where it refers to upstream or to unchanged identifiers: the `.lapce` data directory, crate and binary names, the `LAPCE_DEBUG` environment variable, the `lapce` keymap preset, and attribution.
+Gravity Editor (editor.izdrail.com) is a native code editor written in Rust with a [Floem](https://github.com/lapce/floem) UI and [wgpu](https://github.com/gfx-rs/wgpu) rendering. It is a derivative of [Lapce](https://github.com/lapce/lapce) (Apache License 2.0, copyright the Lapce contributors), with its own highlighting engine, language server client, WASI plugin host, VS Code extension import and keymap presets. Run and Debug settings include the existing DAP adapter; a successful listener check alone does not verify an end-to-end PHP/Xdebug session. The Lapce name remains only where it refers to upstream or to unchanged identifiers: the `.lapce` data directory, crate and binary names, the `LAPCE_DEBUG` environment variable, the `lapce` keymap preset, and attribution.
 
-![](extra/images/screenshot.png)
+## Screenshots
+
+Development previews from the running Linux editor at commit `203a9df`, captured during the [GUI acceptance run](https://github.com/izdrail/editor.izdrail.com/actions/runs/46274050702). These use synthetic PHP projects and a simulated chat endpoint, not private user code or a live model reply. Empty desktop margins have been cropped; the application UI is unchanged.
+
+### PHP constructor completion
+
+Project classes appear while typing a constructor parameter type.
+
+![Gravity Editor offering InvoiceDispatchService for a PHP constructor parameter](extra/images/screenshots/php-constructor-completion.png)
+
+### PHP auto-import
+
+Accepting that completion adds the matching `use` declaration.
+
+![Gravity Editor after accepting InvoiceDispatchService, with its use declaration inserted](extra/images/screenshots/php-auto-import.png)
+
+### Streaming chat
+
+The chat panel renders a streamed response alongside the source file. This preview uses a synthetic response.
+
+![Gravity Editor with a PHP file, terminal and streaming chat panel](extra/images/screenshots/ai-chat-streaming.png)
+
+### Debug settings
+
+Configure the editor log level and open its logs from Settings. This is editor diagnostics UI, not evidence of a live Xdebug session or a fix for a GPU freeze.
+
+![Gravity Editor Debug settings with the editor log level set to trace](extra/images/screenshots/debug-settings.png)
 
 ## User guide
 
@@ -25,7 +51,7 @@ Start with [the Markdown user guide](docs/README.md) for keyboard shortcuts, key
 ### Editing
 * Modal (Vim-like) editing, toggleable with `Core > Modal`
 * Rope-based buffer, built-in terminal, git and search panels, remote workspaces
-* Debug mode (`--debug` or `LAPCE_DEBUG=1`): verbose logs, crash reports with backtraces and language server crash details ([docs/debugging.md](docs/debugging.md))
+* Default-on editor crash/freeze diagnostics with backtraces; Settings > Debug controls the editor log level and directory. `--debug` or `LAPCE_DEBUG=1` enables verbose logging ([docs/debugging.md](docs/debugging.md))
 * Local code folding (groundwork, see [docs/local-folding.md](docs/local-folding.md))
 * Syntax highlighting with Lexilla ([docs/lexilla-highlighting.md](docs/lexilla-highlighting.md)), including dedicated PHP and Laravel lexers ([docs/php-lexers.md](docs/php-lexers.md)), plus TextMate grammars imported from `.vsix` files for languages Lexilla has no lexer for
 
