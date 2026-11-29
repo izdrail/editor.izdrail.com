@@ -1549,13 +1549,13 @@ with (out / 'xvfb.log').open('w') as xlog, (out / 'editor.log').open('w') as log
         shot('61b-slow-worker-before-result')
         from PIL import Image
         ocr = out / '61b-slow-result-ocr.png'
-        Image.open(out / '61b-slow-worker-before-result.png').crop((219, 76, 1000, 412)).resize((1562, 672)).save(ocr)
-        rendered = subprocess.run(['tesseract', str(ocr), 'stdout', '--psm', '11'], env=env, text=True, capture_output=True, check=True, timeout=20).stdout.lower()
+        ImageOps.invert(Image.open(out / '61b-slow-worker-before-result.png').convert('RGB').crop((330, 145, 1030, 265))).resize((1400, 240)).save(ocr)
+        rendered = subprocess.run(['tesseract', str(ocr), 'stdout', '--psm', '6'], env=env, text=True, capture_output=True, check=True, timeout=20).stdout.lower()
         if 'native.example' in rendered:
             raise RuntimeError('Slow-worker negative control already showed project result')
         time.sleep(4.5); shot('61b-slow-worker-no-typing')
-        Image.open(out / '61b-slow-worker-no-typing.png').crop((219, 76, 1000, 412)).resize((1562, 672)).save(ocr)
-        rendered = subprocess.run(['tesseract', str(ocr), 'stdout', '--psm', '11'], env=env, text=True, capture_output=True, check=True, timeout=20).stdout.lower()
+        ImageOps.invert(Image.open(out / '61b-slow-worker-no-typing.png').convert('RGB').crop((330, 145, 1030, 265))).resize((1400, 240)).save(ocr)
+        rendered = subprocess.run(['tesseract', str(ocr), 'stdout', '--psm', '6'], env=env, text=True, capture_output=True, check=True, timeout=20).stdout.lower()
         if 'native.example' not in rendered:
             raise RuntimeError('No-typing slow project result never appeared')
         # One character while scan runs, save before it can finish, then dismiss.
