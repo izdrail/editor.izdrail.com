@@ -63,8 +63,16 @@ def search_settings(term):
     global search_point
     if search_point is not None:
         key('mousemove', *search_point, 'click', '1')
-    # Open Settings focuses its search field; focused empty input hides its
-    # placeholder, so do not require OCR of a non-rendered placeholder.
+    else:
+        # Restored settings tabs do not focus search. Discover its placeholder,
+        # or reuse the field position already verified on the first launch.
+        rows = words('debug-settings-search-before-focus')
+        matches = [r for r in rows if r['text'].strip().lower() == 'search'
+                   and int(r['top']) < 140 and int(r['left']) > 350]
+        if matches:
+            row = matches[0]
+            key('mousemove', str(int(row['left'])+5), str(int(row['top'])+5), 'click', '1')
+    # Fresh Open Settings already focuses search when placeholder is absent.
     key('key', 'ctrl+a')
     key('type', '--clearmodifiers', term)
     time.sleep(1)
