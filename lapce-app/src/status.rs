@@ -10,7 +10,7 @@ use floem::{
         Memo, ReadSignal, RwSignal, SignalGet, SignalUpdate, SignalWith, create_memo,
     },
     style::{AlignItems, CursorStyle, Display},
-    views::{Decorators, dyn_stack, label, stack, svg, tooltip::TooltipExt},
+    views::{Decorators, dyn_stack, label, stack, svg, TooltipExt},
 };
 use indexmap::IndexMap;
 use lapce_core::mode::{Mode, VisualMode};
