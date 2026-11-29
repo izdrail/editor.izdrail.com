@@ -1476,8 +1476,10 @@ with (out / 'xvfb.log').open('w') as xlog, (out / 'editor.log').open('w') as log
             else:
                 # Warnings render in the Problems panel when inline error-lens
                 # styling is hidden. Assert the actual visible diagnostic there.
-                pixels.crop((628, 412, 1000, 675)).resize((1116, 789)).save(ocr_image)
-            rendered = subprocess.run(['tesseract', str(ocr_image), 'stdout', '--psm', '11'], env=env, text=True, capture_output=True, check=True, timeout=20).stdout.lower()
+                from PIL import ImageOps
+                crop = pixels.crop((850, 510, 1430, 595)).convert('RGB')
+                ImageOps.invert(crop).resize((1740, 255)).save(ocr_image)
+            rendered = subprocess.run(['tesseract', str(ocr_image), 'stdout', '--psm', '11' if back else '6'], env=env, text=True, capture_output=True, check=True, timeout=20).stdout.lower()
             expected = 'native php' if back else 'undefined local variable'
             if expected not in rendered:
                 raise RuntimeError('P4 rendered UI assertion failed: ' + capture + ': expected ' + expected)
