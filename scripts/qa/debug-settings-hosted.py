@@ -157,7 +157,7 @@ with (out / 'debug-settings-xvfb.log').open('w') as xlog, (out / 'debug-settings
                 search_settings('editor log directory')
                 # Existing path value is long: locate its unique final component.
                 rows = words('editor-diagnostics-directory-before')
-                matches = [r for r in rows if 'logs-before-restart' in r['text']]
+                matches = [r for r in rows if '/tmp/gravity-debug-settings-' in r['text'] and int(r['top']) > 350 and int(r['left']) > 350]
                 if not matches:
                     raise RuntimeError('Custom editor directory value not visible')
                 row = matches[-1]
