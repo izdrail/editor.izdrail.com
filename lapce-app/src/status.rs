@@ -115,6 +115,7 @@ pub fn status(
         };
         format!("Ghost: {accept} accept, {cancel} dismiss")
     };
+    let wrap_tab = window_tab_data.clone();
     let mode = create_memo(move |_| window_tab_data.mode());
 
     stack((
@@ -554,7 +555,6 @@ pub fn status(
                 s.border_left(1.0)
                     .border_color(config.get().color(LapceColor::LAPCE_BORDER))
             });
-            let wrap_tab = window_tab_data.clone();
             let wrap_info = status_text(
                 config, editor, palette_status, keyboard_focus,
                 move || if config.get().editor.wrap_style == crate::config::editor::WrapStyle::None {
