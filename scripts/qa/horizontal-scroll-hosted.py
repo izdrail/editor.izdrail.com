@@ -79,14 +79,12 @@ with (out/'horizontal-xvfb.log').open('w') as xlog, (out/'horizontal-editor.log'
         key('click','--repeat','12','--delay','40','5')
         key('keyup','Shift_L')
         shifted = words('horizontal-shift-wheel-right')
-        # Horizontal scroll also moves text of the anchor offscreen. The gutter's
-        # visible line3 y-coordinate is the independent vertical reference.
-        def gutter_line3(rows):
-            matches = [r for r in rows if r['text'].strip() == '3' and int(r['left']) < 340 and int(r['top']) < 220]
-            if not matches: raise RuntimeError('Line3 gutter anchor absent')
-            return int(matches[-1]['top'])
-        if abs(gutter_line3(initial)-gutter_line3(shifted)) > 2:
-            raise RuntimeError('Shift+wheel changed vertical viewport')
+        # Compare the rendered line-number anchor strip directly. OCR of a
+        # single small gutter digit is unreliable, pixels must stay identical.
+        before_gutter = Image.open(out/'horizontal-default-no-wrap.png').crop((285,88,315,160))
+        after_gutter = Image.open(out/'horizontal-shift-wheel-right.png').crop((285,88,315,160))
+        if before_gutter.tobytes() != after_gutter.tobytes():
+            raise RuntimeError('Shift+wheel changed vertical gutter anchor pixels')
         if 'LEFT_EDGE' in ' '.join(r['text'] for r in shifted):
             raise RuntimeError('Shift+wheel did not move horizontal viewport')
         key('keydown','Shift_L')
