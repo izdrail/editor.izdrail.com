@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from PIL import Image, ImageOps, ImageEnhance
 
 binary = str(Path(sys.argv[1]).resolve())
 out = Path(sys.argv[2]).resolve()
@@ -34,8 +35,18 @@ def shot(name):
 
 def words(name):
     path = shot(name)
-    text = subprocess.run(['tesseract', str(path), 'stdout', 'tsv'], capture_output=True, text=True, check=True, timeout=20).stdout
-    return list(csv.DictReader(io.StringIO(text), delimiter='\t'))
+    # Dark-theme small text is missed by default page segmentation. Preserve
+    # original screenshot, OCR an enlarged light-background derivative.
+    image = Image.open(path).convert('RGB')
+    enhanced = ImageEnhance.Contrast(ImageOps.invert(image).convert('L')).enhance(2)
+    ocr = out / (name + '-ocr.png')
+    enhanced.resize((image.width * 2, image.height * 2)).save(ocr)
+    text = subprocess.run(['tesseract', str(ocr), 'stdout', '--psm', '11', 'tsv'], capture_output=True, text=True, check=True, timeout=20).stdout
+    rows = list(csv.DictReader(io.StringIO(text), delimiter='\t'))
+    for row in rows:
+        for field in ['left', 'top', 'width', 'height']:
+            row[field] = str(int(row[field]) // 2)
+    return rows
 
 def click_word(target, name):
     rows = words(name)
@@ -58,7 +69,7 @@ def search_settings(term):
     if search_point is None:
         matches = [r for r in words('debug-settings-search-filled')
                    if r['text'].strip().lower() == term.lower()
-                   and int(r['top']) < 120 and int(r['left']) > 350]
+                   and int(r['top']) < 140 and int(r['left']) > 350]
         if not matches:
             raise RuntimeError('Focused settings search did not render filter')
         row = matches[0]
