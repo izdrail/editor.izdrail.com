@@ -68,7 +68,7 @@ def search_settings(term):
     time.sleep(1)
     if search_point is None:
         matches = [r for r in words('debug-settings-search-filled')
-                   if r['text'].strip().lower() == term.lower()
+                   if r['text'].strip().lower() == term.split()[0].lower()
                    and int(r['top']) < 140 and int(r['left']) > 350]
         if not matches:
             raise RuntimeError('Focused settings search did not render filter')
