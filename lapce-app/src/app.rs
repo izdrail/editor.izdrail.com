@@ -4386,6 +4386,9 @@ pub fn launch() {
             .unwrap();
     }
 
+    // Capture bounded diagnostics when UI heartbeats are delayed over 2 seconds.
+    crate::ui_watchdog::start();
+
     // Periodic layout autosave. SIGTERM/SIGINT and crashes skip the close
     // path, so without this the panel layout is lost. The thread only sends
     // a unit tick; the save itself runs on the UI thread.

@@ -54,6 +54,8 @@ with (out / 'startup-soak-xvfb.log').open('w') as xlog, (out / 'startup-soak.log
                 expected = '<?php\nnamespace Probe;\nclass StartupProbe {}\n'
                 (project / 'startup-probe.php').write_text(expected)
                 env = env_base | {'HOME': str(home), 'XDG_CONFIG_HOME': str(home / '.config'), 'XDG_DATA_HOME': str(home / '.local/share')}
+                if cycle == 0:
+                    env |= {'LAPCE_DEBUG_UI_TRACE': '1', 'LAPCE_QA_UI_WATCHDOG_BLOCK': '1'}
                 label = 'startup-soak-' + str(cycle)
                 with (out / (label + '.log')).open('w') as log:
                     app = subprocess.Popen([binary, str(project), '--wait', '--new'], env=env, stdout=log, stderr=subprocess.STDOUT, preexec_fn=allow_diagnostic_attach)
@@ -93,6 +95,21 @@ with (out / 'startup-soak-xvfb.log').open('w') as xlog, (out / 'startup-soak.log
                         if not matched:
                             sample(app, label)
                             raise RuntimeError(label + ': UI clipboard response missing within8seconds')
+                        if cycle == 0:
+                            deadline = time.monotonic() + 10
+                            while time.monotonic() < deadline:
+                                stall = list(home.rglob('ui-stall-*-latest.log'))
+                                recovery = list(home.rglob('ui-stall-*-recovered.log'))
+                                if stall and recovery:
+                                    break
+                                time.sleep(0.2)
+                            if not stall or not recovery:
+                                raise RuntimeError('Injected 3s UI block did not produce both watchdog reports')
+                            stall_text, recovery_text = stall[0].read_text(), recovery[0].read_text()
+                            if 'UI heartbeat delayed' not in stall_text or 'Recovery callback only' not in recovery_text:
+                                raise RuntimeError('Watchdog files lacked required content')
+                            (out / 'watchdog-injected-stall.log').write_text(stall_text)
+                            (out / 'watchdog-injected-recovery.log').write_text(recovery_text)
                         results.write(f'{label} PASS pid={app.pid} startup_and_input_ms={(time.monotonic()-start)*1000:.1f}\n')
                     except subprocess.TimeoutExpired:
                         sample(app, label)

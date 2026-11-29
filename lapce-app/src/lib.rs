@@ -178,3 +178,5 @@ mod agent_connection_ui;
 mod agent_scope_ui;
 
 mod provider_setup_ui;
+
+mod ui_watchdog;
