@@ -87,6 +87,8 @@ try:
     gui.key('Return')
 
     saved_round1 = False
+    last_applied_disk = None
+    applies = 0
     saw_unsaved_refusal = False
     saw_pending_refusal = False
     deadline = time.monotonic() + 240
@@ -101,10 +103,14 @@ try:
         # Round 2 (run 46521373159): OCR dropped the green "Apply all hunks"
         # button but still read "Apply accepted hunks" under the card, which
         # applies the same accepted hunk. Detect either, click either.
-        if 'apply all hunks' in text or 'apply accepted hunks' in text:
+        disk = target.read_text()
+        # One Apply click per disk state: if the card label outlives the apply
+        # (or the save never lands), the same disk content must not be applied
+        # again. A finished file never counts as pending.
+        if ('apply all hunks' in text or 'apply accepted hunks' in text) and disk != 'state: fixed\n' and disk != last_applied_disk:
             # Proposal pending. Nothing may be on disk before Apply.
-            if target.read_text() not in (BROKEN, 'state: half-fixed\n'):
-                raise RuntimeError('Disk changed before Apply: ' + repr(target.read_text()))
+            if disk not in (BROKEN, 'state: half-fixed\n'):
+                raise RuntimeError('Disk changed before Apply: ' + repr(disk))
             if not saw_pending_refusal and 'verify:' in text:
                 gui.click_phrase(path, 'run verify')
                 time.sleep(1)
@@ -113,10 +119,14 @@ try:
                     saw_pending_refusal = True
                     note('PENDING_REFUSAL seen')
                 path = gui.shot('after-refusal')
+            applies += 1
+            gui.shot(f'round-{applies}-before-apply')
             try:
                 gui.click_phrase(path, 'apply all hunks')
             except RuntimeError:
                 gui.click_phrase(path, 'apply accepted hunks')
+            last_applied_disk = disk
+            note(f'APPLY clicked round {applies}, disk={disk!r}')
             time.sleep(2)
             gui.shot('applied-unsaved')
             if not saw_unsaved_refusal:
