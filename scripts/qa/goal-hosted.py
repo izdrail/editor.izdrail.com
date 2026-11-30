@@ -53,7 +53,17 @@ try:
     # geometry click did not register in run 46476906867 (the row still read
     # "not approved"), so hover first, click, and retry with a screenshot each
     # time; the attempts are logged so the next artifact shows which one worked.
-    approved = initial
+    # Run 46487406163: the click works but the first one can be dropped, the
+    # whole-panel OCR cannot read the small row, and a second click on the same
+    # spot hits "Revoke" and undoes the approval. So OCR only the row (it holds
+    # "Revoke" once approved), and never click again after "Revoke" shows.
+    def row_text():
+        g = gui.geometry()
+        box = (int(g['X']) + int(g['WIDTH']) - 300, int(g['Y']) + int(g['HEIGHT']) - 260, int(g['X']) + int(g['WIDTH']), int(g['Y']) + int(g['HEIGHT']) - 180)
+        path = gui.shot('reads-approved')
+        return path, ' '.join(w['text'] for w in gui.words(path, box)).lower()
+
+    approved = False
     for attempt in range(1, 5):
         g = gui.geometry()
         px = int(g['X']) + int(g['WIDTH']) - 267
@@ -64,18 +74,15 @@ try:
         time.sleep(0.4)
         gui.run('click', '1')
         time.sleep(1.5)
-        approved = gui.shot('reads-approved')
-        seen = gui.text(approved)
-        note(f'approve attempt {attempt} at ({px},{py}): approved={"approved for this window" in seen}')
-        if 'approved for this window' in seen:
+        path, seen = row_text()
+        approved = 'revoke' in seen or 'approved for this window' in seen
+        note(f'approve attempt {attempt} at ({px},{py}): approved={approved} row={seen!r}')
+        if approved:
             break
-    if 'approved for this window' not in gui.text(approved):
+    if not approved:
         raise RuntimeError('Project reads were not approved after 4 clicks, see reads-approved PNGs')
-    placeholder = [w for w in gui.words(approved) if w['text'].lower().strip('.,:;') == 'anything' and int(w['top']) > 550]
-    if not placeholder:
-        raise RuntimeError('Composer placeholder not found')
-    w = max(placeholder, key=lambda r: int(r['top']))
-    gui.run('mousemove', str(int(w['left']) + 10), str(int(w['top']) + 6), 'click', '1')
+    # Composer placeholder: 197px from the right edge, 170px from the bottom.
+    gui.click_window(197, 170)
     gui.type('/goal set the state to fixed --verify "sh check.sh"')
     gui.key('Return')
 
