@@ -968,6 +968,11 @@ fn send_agent(tab: &WindowTabData, mode: crate::agent_loop::Mode, prompt: &str) 
     // QA: a 1.5B model replied with a node tutorial to a PHP fix).
     let editor_ctx = context(tab);
     let mut wire = wire;
+    // AGENTS.md (parity row 17): bounded, labelled as untrusted project
+    // guidance; it cannot change tools, permissions or review.
+    if let Some(rules) = crate::project_rules::load(&root) {
+        wire.push_str(&crate::project_rules::block(&rules));
+    }
     if let Some(ctx) = &editor_ctx {
         // Name the file workspace-relative: models copy the path they
         // see, and read_file only accepts relative paths (host QA on

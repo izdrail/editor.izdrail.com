@@ -36,6 +36,7 @@ pub mod channel_hover;
 pub mod chat;
 pub mod chat_credentials;
 pub mod chat_schedule;
+pub mod project_rules;
 pub mod chat_session;
 pub mod class_const_refs;
 pub mod class_refs;
