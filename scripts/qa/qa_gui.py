@@ -169,7 +169,7 @@ class Gui:
         raise RuntimeError(f'Missing UI text: {needle} (last capture {last})')
 
     def click_word(self, path, value, region='panel', index=0):
-        value = value.lower()
+        value = value.lower().strip('.,:;')
         found = [w for w in self.words(path, region) if w['text'].lower().strip('.,:;') == value]
         if len(found) <= index:
             raise RuntimeError(f'Missing click target: {value}')

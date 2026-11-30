@@ -103,7 +103,7 @@ try:
             if target.read_text() not in (BROKEN, 'state: half-fixed\n'):
                 raise RuntimeError('Disk changed before Apply: ' + repr(target.read_text()))
             if not saw_pending_refusal and 'verify:' in text:
-                gui.click_word(path, 'verify:')
+                gui.click_phrase(path, 'run verify')
                 time.sleep(1)
                 refusal = gui.shot('verify-while-pending')
                 if 'reject the pending' in gui.text(refusal):
@@ -116,7 +116,7 @@ try:
             if not saw_unsaved_refusal:
                 text = gui.text(gui.shot('applied-card'))
                 if 'verify:' in text:
-                    gui.click_word(gui.shot('click-verify-unsaved'), 'verify:')
+                    gui.click_phrase(gui.shot('click-verify-unsaved'), 'run verify')
                     time.sleep(1)
                     if 'save these files first' in gui.text(gui.shot('verify-while-unsaved')):
                         saw_unsaved_refusal = True
@@ -131,7 +131,7 @@ try:
             gui.shot('saved')
             continue
         if 'verify:' in text:
-            gui.click_word(path, 'verify:')
+            gui.click_phrase(path, 'run verify')
             note('Run verify clicked, disk=' + repr(target.read_text()))
             time.sleep(4)
     final = gui.shot('final')
