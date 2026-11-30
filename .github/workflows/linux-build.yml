@@ -206,9 +206,8 @@ jobs:
           WGPU_BACKEND: vulkan
         run: python3 scripts/qa/goal-hosted.py target/release/gravity target/goal-acceptance
 
-      - name: Git file history and compare palette commands (non-blocking until two consecutive greens)
+      - name: Git file history and compare palette commands
         if: success() || failure()
-        continue-on-error: true
         env:
           LIBGL_ALWAYS_SOFTWARE: 1
           WGPU_BACKEND: vulkan
