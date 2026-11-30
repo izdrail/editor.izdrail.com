@@ -102,6 +102,14 @@ pub fn context_report(
     out
 }
 
+/// `/grill-me <task>`: the Ask-mode prompt that interviews the owner
+/// before any work. Ask is read-only, so this can only ask questions.
+pub fn grill_me_prompt(task: &str) -> String {
+    format!(
+        "Interview me about the task below before anything is done. Ask exactly one question at a time and wait for my answer. With each question, give your recommended answer. Read project files when that answers a question yourself instead of asking me. Stop when you have enough to start, then summarize the decisions in a short list. Do not propose edits yet.\n\nTask: {task}"
+    )
+}
+
 pub fn assemble(
     history: &[Message],
     prompt: &str,
@@ -254,6 +262,8 @@ pub enum SlashCommand {
     Ask(String),
     Btw(String),
     Learn(String),
+    /// Interview in Ask mode before any work (Antigravity /grill-me).
+    GrillMe(String),
     /// Local report of the Chat lane context; takes no text.
     Context,
 }
@@ -273,9 +283,9 @@ pub fn parse_slash(input: &str) -> Option<Result<SlashCommand, String>> {
             Err("/context takes no text.".to_string())
         });
     }
-    if !matches!(command, "/plan" | "/ask" | "/btw" | "/learn") {
+    if !matches!(command, "/plan" | "/ask" | "/btw" | "/learn" | "/grill-me") {
         return Some(Err(format!(
-            "Unknown command {command}. Supported: /plan, /ask, /btw, /learn, /context."
+            "Unknown command {command}. Supported: /plan, /ask, /btw, /learn, /grill-me, /context."
         )));
     }
     if rest.is_empty() {
@@ -285,6 +295,7 @@ pub fn parse_slash(input: &str) -> Option<Result<SlashCommand, String>> {
         "/plan" => SlashCommand::Plan(rest.to_string()),
         "/ask" => SlashCommand::Ask(rest.to_string()),
         "/learn" => SlashCommand::Learn(rest.to_string()),
+        "/grill-me" => SlashCommand::GrillMe(rest.to_string()),
         _ => SlashCommand::Btw(rest.to_string()),
     }))
 }
@@ -1458,6 +1469,20 @@ mod cancellation_tests {
         assert!(matches!(&updates[0], Update::Delta(text) if text == "first"));
         assert!(matches!(&updates[1], Update::Delta(text) if text == " café"));
         assert!(matches!(&updates[2], Update::Done(_)));
+    }
+
+    #[test]
+    fn slash_grill_me_parses_and_builds_a_read_only_interview_prompt() {
+        assert_eq!(
+            parse_slash("/grill-me add OIDC login"),
+            Some(Ok(SlashCommand::GrillMe("add OIDC login".into())))
+        );
+        assert!(matches!(parse_slash("/grill-me"), Some(Err(_))));
+        let p = grill_me_prompt("add OIDC login");
+        assert!(p.contains("one question at a time"));
+        assert!(p.contains("recommended answer"));
+        assert!(p.contains("Do not propose edits"));
+        assert!(p.ends_with("Task: add OIDC login"));
     }
 
     #[test]

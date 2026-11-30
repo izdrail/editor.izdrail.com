@@ -431,6 +431,14 @@ fn send(tab: &WindowTabData) {
             learn_note(tab, &note);
             return;
         }
+        Some(Ok(chat::SlashCommand::GrillMe(text))) => {
+            send_agent(
+                tab,
+                crate::agent_loop::Mode::Ask,
+                &chat::grill_me_prompt(&text),
+            );
+            return;
+        }
         Some(Ok(chat::SlashCommand::Context)) => {
             context_command(tab);
             return;
