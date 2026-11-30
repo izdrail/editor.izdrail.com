@@ -1996,3 +1996,86 @@ mod rev_snapshot_tests {
         assert!(!snap().evaluate(9, None, &[12]));
     }
 }
+
+#[cfg(test)]
+mod rev_snapshot_buffer_tests {
+    use super::*;
+    use lapce_core::{
+        buffer::{rope_text::RopeText, Buffer},
+        editor::EditType,
+        selection::Selection,
+    };
+
+    /// CRLF line endings and a multibyte character above the cursor line.
+    const TEXT: &str = "<?php\r\nnamespace Ü;\r\n\r\n$x = Us";
+
+    fn insert(buffer: &mut Buffer, at: usize, text: &str) {
+        buffer.edit(&[(&Selection::caret(at), text)], EditType::Other);
+    }
+    /// Start of the blank line after the namespace: where a `use` edit would end.
+    fn use_line_end(buffer: &Buffer) -> usize {
+        buffer.offset_of_line(2)
+    }
+
+    #[test]
+    fn typing_after_the_cursor_keeps_the_use_edit_valid() {
+        let mut buffer = Buffer::new(TEXT);
+        let snap = RevSnapshot::capture(&buffer, buffer.len());
+        let end = use_line_end(&buffer);
+        let at = buffer.len();
+        insert(&mut buffer, at, "er");
+        assert!(snap.edits_still_valid(&buffer, &[end]));
+    }
+    #[test]
+    fn typing_earlier_on_the_cursor_line_keeps_the_use_edit_valid() {
+        let mut buffer = Buffer::new(TEXT);
+        let snap = RevSnapshot::capture(&buffer, buffer.len());
+        let end = use_line_end(&buffer);
+        let line = buffer.offset_of_line(buffer.line_of_offset(buffer.len()));
+        insert(&mut buffer, line + 1, "y");
+        assert!(snap.edits_still_valid(&buffer, &[end]));
+    }
+    #[test]
+    fn inserting_a_line_above_refuses_and_leaves_the_buffer_alone() {
+        let mut buffer = Buffer::new(TEXT);
+        let snap = RevSnapshot::capture(&buffer, buffer.len());
+        let end = use_line_end(&buffer);
+        insert(&mut buffer, 7, "// new\r\n");
+        let before = buffer.to_string();
+        assert!(!snap.edits_still_valid(&buffer, &[end]));
+        assert_eq!(buffer.to_string(), before);
+    }
+    #[test]
+    fn a_character_change_above_refuses() {
+        let mut buffer = Buffer::new(TEXT);
+        let snap = RevSnapshot::capture(&buffer, buffer.len());
+        let end = use_line_end(&buffer);
+        insert(&mut buffer, 7, "x");
+        assert!(!snap.edits_still_valid(&buffer, &[end]));
+    }
+    #[test]
+    fn edit_above_then_undo_applies_again() {
+        let mut buffer = Buffer::new(TEXT);
+        let snap = RevSnapshot::capture(&buffer, buffer.len());
+        let end = use_line_end(&buffer);
+        insert(&mut buffer, 7, "x");
+        buffer.do_undo().unwrap();
+        assert_eq!(buffer.to_string(), TEXT);
+        assert!(snap.edits_still_valid(&buffer, &[end]));
+    }
+    #[test]
+    fn an_edit_on_the_cursor_line_after_a_keystroke_is_refused() {
+        let mut buffer = Buffer::new(TEXT);
+        let snap = RevSnapshot::capture(&buffer, buffer.len());
+        let on_cursor_line = buffer.len();
+        let at = buffer.len();
+        insert(&mut buffer, at, "e");
+        assert!(!snap.edits_still_valid(&buffer, &[on_cursor_line]));
+    }
+    #[test]
+    fn an_unchanged_buffer_always_applies() {
+        let buffer = Buffer::new(TEXT);
+        let snap = RevSnapshot::capture(&buffer, buffer.len());
+        assert!(snap.edits_still_valid(&buffer, &[buffer.len()]));
+    }
+}

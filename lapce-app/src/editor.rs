@@ -3720,7 +3720,11 @@ impl EditorData {
             // Projected (Blade) sessions keep their own freshness check, the
             // source guard: their edit ranges are in source coordinates, not
             // in this buffer's.
-            if item.source == crate::completion_sources::CompletionSource::Lsp
+            // Native items carry their own strict revision check
+            // (native_php_revision, enforced in apply). Every other source
+            // goes through this gate, so a future source that sets
+            // additionalTextEdits is never left ungated.
+            if item.source != crate::completion_sources::CompletionSource::Native
                 && source_guard.is_none()
                 && doc.projection.get_untracked().is_none()
                 && !self.lsp_additional_edits_valid(snapshot, &item.item)
