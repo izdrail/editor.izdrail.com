@@ -405,6 +405,61 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn file_sha256(path: &std::path::Path) -> Result<String> {
     Ok(sha256_hex(&std::fs::read(path)?))
 }
+/// Process-lifetime cache for `phpantom_needs_install`: hashing the pinned
+/// binary on every PHP sync is wasted work. Keyed by (path, mtime, len), so
+/// an install or a swapped file invalidates it. The launch path re-hashes
+/// regardless, so this never weakens verification.
+static PHPANTOM_VERIFIED: std::sync::OnceLock<
+    std::sync::Mutex<Option<(PathBuf, std::time::SystemTime, u64)>>,
+> = std::sync::OnceLock::new();
+
+/// The managed PHPantom binary at `binary` hashes to `expected`, consulting
+/// the process-lifetime cache before re-hashing.
+fn phpantom_binary_verified(binary: &std::path::Path, expected: &str) -> bool {
+    let Ok(meta) = std::fs::metadata(binary) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let key = (
+        binary.to_path_buf(),
+        meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+        meta.len(),
+    );
+    let cache = PHPANTOM_VERIFIED.get_or_init(|| std::sync::Mutex::new(None));
+    if cache.lock().map(|c| c.as_ref() == Some(&key)).unwrap_or(false) {
+        return true;
+    }
+    if file_sha256(binary).ok().as_deref() == Some(expected) {
+        if let Ok(mut c) = cache.lock() {
+            *c = Some(key);
+        }
+        return true;
+    }
+    false
+}
+
+/// The decision behind `Registry::phpantom_needs_install`, parameterized for
+/// tests: auto-install off, no platform asset or no data directory never
+/// installs; a missing or hash-mismatching binary does.
+fn phpantom_needs_install_inner(
+    auto_install: bool,
+    binary: Option<PathBuf>,
+    expected_hash: Option<&str>,
+) -> bool {
+    if !auto_install {
+        return false;
+    }
+    let Some(expected) = expected_hash else {
+        return false;
+    };
+    match binary {
+        Some(binary) => !phpantom_binary_verified(&binary, expected),
+        None => false,
+    }
+}
+
 impl Registry {
     pub fn load() -> Result<Self> {
         let path = Directory::config_directory()
@@ -627,19 +682,11 @@ impl Registry {
     /// this registry may do it. The manager runs the install off its own
     /// thread, so a slow download never blocks language-server work.
     pub fn phpantom_needs_install(&self) -> bool {
-        if !self.auto_install {
-            return false;
-        }
-        let Some(asset) = phpantom_asset() else {
-            return false;
-        };
-        match phpantom_binary() {
-            Some(binary) => {
-                !binary.is_file()
-                    || file_sha256(&binary).ok().as_deref() != Some(asset.binary)
-            }
-            None => false,
-        }
+        phpantom_needs_install_inner(
+            self.auto_install,
+            phpantom_binary(),
+            phpantom_asset().map(|asset| asset.binary),
+        )
     }
     /// Download, verify and install the pinned PHPantom binary. Standalone,
     /// so the manager can run it off its own thread; the existing-hash fast
@@ -711,17 +758,22 @@ impl Registry {
             .prefix(".phpantom-")
             .tempfile_in(dir)?;
         std::io::Write::write_all(&mut tmp, &executable)?;
-        tmp.persist(&binary).with_context(|| {
-            "Could not replace the managed PHPantom executable (on Windows it cannot be replaced while PHPantom is running; stop it and retry)"
-        })?;
+        // Mark the temp file executable BEFORE the atomic persist: two
+        // proxies (two windows) can install at once, and a racing reader
+        // must never see a non-executable or half-written binary at the
+        // final path. persist is a rename, and even a torn file would fail
+        // the launch hash check and be replaced, never run.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(
-                &binary,
+                tmp.path(),
                 std::fs::Permissions::from_mode(0o755),
             )?;
         }
+        tmp.persist(&binary).with_context(|| {
+            "Could not replace the managed PHPantom executable (on Windows it cannot be replaced while PHPantom is running; stop it and retry)"
+        })?;
         Ok(binary)
     }
     /// Download the pinned phpactor.phar into the managed directory (once) and
@@ -1314,5 +1366,60 @@ command = "/opt/my-phpactor"
         // The managed default bundles its runtime: installable without php.
         let stock = registry.servers["laravel-lsp"].clone();
         assert!(!registry.is_missing(&stock));
+    }
+}
+
+#[cfg(test)]
+mod phpantom_install_tests {
+    use super::{file_sha256, phpantom_needs_install_inner};
+
+    #[test]
+    fn missing_binary_needs_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("phpantom_lsp");
+        assert!(phpantom_needs_install_inner(
+            true,
+            Some(path),
+            Some("deadbeef")
+        ));
+    }
+
+    #[test]
+    fn wrong_hash_needs_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("phpantom_lsp");
+        std::fs::write(&path, b"not the pinned binary").unwrap();
+        assert!(phpantom_needs_install_inner(
+            true,
+            Some(path),
+            Some("deadbeef")
+        ));
+    }
+
+    #[test]
+    fn matching_hash_needs_no_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("phpantom_lsp");
+        std::fs::write(&path, b"the pinned bytes").unwrap();
+        let hash = file_sha256(&path).unwrap();
+        assert!(!phpantom_needs_install_inner(
+            true,
+            Some(path),
+            Some(&hash)
+        ));
+    }
+
+    #[test]
+    fn no_auto_install_asset_or_directory_needs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("phpantom_lsp");
+        std::fs::write(&path, b"x").unwrap();
+        assert!(!phpantom_needs_install_inner(
+            false,
+            Some(path.clone()),
+            Some("deadbeef")
+        ));
+        assert!(!phpantom_needs_install_inner(true, Some(path), None));
+        assert!(!phpantom_needs_install_inner(true, None, Some("deadbeef")));
     }
 }

@@ -464,6 +464,25 @@ pub enum Job {
     },
     Shutdown,
 }
+/// Guarantees a PhpantomInstalled reply even when the install thread
+/// panics: drop sends the Err unless the thread disarmed the guard by
+/// sending its result first.
+struct InstallReply {
+    reply: Option<crossbeam_channel::Sender<Job>>,
+    name: String,
+}
+impl Drop for InstallReply {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(Job::PhpantomInstalled {
+                name: self.name.clone(),
+                result: Err(
+                    "install thread ended without reporting (panic)".to_string(),
+                ),
+            });
+        }
+    }
+}
 /// Where `enable`/`disable` persist to and reload from. `None` (tests built
 /// with `with_registry`) keeps the change in memory only.
 #[derive(Clone, Copy)]
@@ -860,18 +879,35 @@ impl Manager {
                                 let reply = resync.clone();
                                 let install_name = name.clone();
                                 std::thread::spawn(move || {
+                                    // A panic must still answer, or the
+                                    // manager keeps the name in `installing`
+                                    // forever and PHPantom never starts in
+                                    // this proxy.
+                                    let mut guard = InstallReply {
+                                        reply: Some(reply),
+                                        name: install_name,
+                                    };
                                     let result =
                                         registry::Registry::install_phpantom()
                                             .map(|_| ())
                                             .map_err(|error| error.to_string());
-                                    let _ = reply.send(Job::PhpantomInstalled {
-                                        name: install_name,
-                                        result,
-                                    });
+                                    if let Some(reply) = guard.reply.take() {
+                                        let _ = reply.send(
+                                            Job::PhpantomInstalled {
+                                                name: guard.name.clone(),
+                                                result,
+                                            },
+                                        );
+                                    }
                                 });
                             }
-                            // Not a failure: the install completion re-syncs
-                            // open documents, which retries the start.
+                            // Not a failure: this bail leaves the start
+                            // closure as its Err, which only answers the
+                            // optional Request callback (Sync jobs carry
+                            // none). The failure counter and the error toast
+                            // live in the `match launch` Err arm below, which
+                            // this path never reaches, so the re-sync sent
+                            // when the install completes is not throttled.
                             anyhow::bail!("{name} is being installed");
                         }
                         core.notification(CoreNotification::ShowMessage {
