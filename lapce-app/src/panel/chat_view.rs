@@ -924,6 +924,32 @@ fn accept_mention_at(
     }
 }
 
+/// Fold one extra root's search into the primary result: matches get the
+/// `@name/` prefix, a failing root marks the result truncated instead of
+/// failing the whole search, and the total is capped.
+fn merge_extra_search(
+    into: &mut crate::agent_read::SearchResult,
+    roots: &crate::project_roots::ProjectRoots,
+    index: usize,
+    result: Result<crate::agent_read::SearchResult, String>,
+) {
+    const TOTAL_MATCH_CAP: usize = 200;
+    match result {
+        Ok(r) => {
+            into.truncated |= r.truncated;
+            into.skipped_files += r.skipped_files;
+            for (path, line, text) in r.matches {
+                if into.matches.len() >= TOTAL_MATCH_CAP {
+                    into.truncated = true;
+                    break;
+                }
+                into.matches.push((roots.display(index, &path), line, text));
+            }
+        }
+        Err(_) => into.truncated = true,
+    }
+}
+
 fn resolve_mentions(
     root: &std::path::Path,
     prompt: &str,
@@ -1308,6 +1334,35 @@ fn send_agent(tab: &WindowTabData, mode: crate::agent_loop::Mode, prompt: &str) 
             }
             let prompt = format!("{prompt}{web_extra}");
             let reader = crate::agent_read::ReadRoot::new(&root, true)?;
+            // Extra read-only roots from the owner's per-user file. A
+            // root that fails to open is dropped with a note, so the
+            // prompt never names a root the tools cannot read.
+            let (mut project_roots, root_notes) =
+                match lapce_core::directory::Directory::config_directory() {
+                    Some(dir) => crate::project_roots::ProjectRoots::load(&dir, &root),
+                    None => Default::default(),
+                };
+            let mut extra_readers = Vec::new();
+            project_roots.extra.retain(|r| {
+                match crate::agent_read::ReadRoot::new(&r.path, true) {
+                    Ok(rd) => {
+                        extra_readers.push(rd);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            });
+            for note in &root_notes {
+                journal_and_send(&journal, &tx, AgentUpdate::Step(AgentStepRow {
+                    title: "Project roots".to_string(),
+                    detail: note.clone(),
+                    error: false,
+                }));
+            }
+            let prompt = match project_roots.prompt_note() {
+                Some(note) => format!("{prompt}{note}"),
+                None => prompt,
+            };
             let (mut mcp_pool, mcp_notes) = if mode == crate::agent_loop::Mode::Act
             {
                 crate::agent_mcp::McpPool::connect(&root)
@@ -1359,11 +1414,14 @@ fn send_agent(tab: &WindowTabData, mode: crate::agent_loop::Mode, prompt: &str) 
                             .ok_or("Missing path")?;
                         // Models repeat the absolute path they saw
                         // in earlier context (host QA on 253cd71).
-                        let content =
-                            reader.read(crate::agent_read::workspace_relative(
-                                &root,
-                                std::path::Path::new(path),
-                            ))?;
+                        let (which, rel) = project_roots
+                            .resolve(std::path::Path::new(path))?;
+                        let content = match which {
+                            Some(i) => extra_readers[i].read(&rel)?,
+                            None => reader.read(
+                                crate::agent_read::workspace_relative(&root, &rel),
+                            )?,
+                        };
                         // What the model received, not what is on
                         // disk: the staleness check compares this
                         // digest with the live buffer at review time.
@@ -1383,19 +1441,33 @@ fn send_agent(tab: &WindowTabData, mode: crate::agent_loop::Mode, prompt: &str) 
                         Ok(content)
                     }
                     "search" => {
-                        let result = reader.search(
-                            call.arguments["literal"]
-                                .as_str()
-                                .ok_or("Missing literal")?,
-                        )?;
+                        let literal = call.arguments["literal"]
+                            .as_str()
+                            .ok_or("Missing literal")?;
+                        let mut result = reader.search(literal)?;
+                        for (i, extra) in extra_readers.iter().enumerate() {
+                            merge_extra_search(
+                                &mut result,
+                                &project_roots,
+                                i,
+                                extra.search(literal),
+                            );
+                        }
                         Ok(serde_json::json!({"matches":result.matches,"truncated":result.truncated,"skipped_files":result.skipped_files}).to_string())
                     }
                     "regex_search" => {
-                        let result = reader.search_regex(
-                            call.arguments["pattern"]
-                                .as_str()
-                                .ok_or("Missing pattern")?,
-                        )?;
+                        let pattern = call.arguments["pattern"]
+                            .as_str()
+                            .ok_or("Missing pattern")?;
+                        let mut result = reader.search_regex(pattern)?;
+                        for (i, extra) in extra_readers.iter().enumerate() {
+                            merge_extra_search(
+                                &mut result,
+                                &project_roots,
+                                i,
+                                extra.search_regex(pattern),
+                            );
+                        }
                         Ok(serde_json::json!({"matches":result.matches,"truncated":result.truncated,"skipped_files":result.skipped_files}).to_string())
                     }
                     "symbol_search" => {

@@ -35,7 +35,11 @@ pub struct Snapshot {
     pub applied: BTreeMap<String, BufferState>,
 }
 fn safe_path(path: &str) -> bool {
+    // A leading `@name/` addresses a read-only extra project root. Act
+    // may only change the primary root, so such a path is never a
+    // proposal target (it would otherwise create an "@name" folder).
     !path.is_empty()
+        && !path.starts_with('@')
         && Path::new(path).components().all(|c| match c {
             Component::Normal(n) => n.to_str().is_some_and(|s| {
                 let s = s.to_ascii_lowercase();
@@ -787,6 +791,9 @@ mod tests {
         let (mut p, current) = fixture();
         p.changes[0].path = "../outside".into();
         assert!(p.digest().is_err());
+        let (mut p, _) = fixture();
+        p.changes[0].path = "@docs/a.md".into();
+        assert!(p.digest().is_err(), "extra-root paths are never Act targets");
         let (mut p, _) = fixture();
         p.changes.push(p.changes[0].clone());
         assert!(p.digest().is_err());
