@@ -49,13 +49,28 @@ try:
     time.sleep(1)
     initial = gui.shot('act-mode')
     # The 'Approve' link sits at image (1029,598) of the 1313x875 capture, 267px
-    # from the window's right edge and 217px from its bottom. OCR click_word
-    # reported success in run 46466930956 but the row still read "not approved".
-    gui.click_window(267, 217)
-    time.sleep(1)
-    approved = gui.shot('reads-approved')
+    # from the window's right edge and 217px from its bottom. A single
+    # geometry click did not register in run 46476906867 (the row still read
+    # "not approved"), so hover first, click, and retry with a screenshot each
+    # time; the attempts are logged so the next artifact shows which one worked.
+    approved = initial
+    for attempt in range(1, 5):
+        g = gui.geometry()
+        px = int(g['X']) + int(g['WIDTH']) - 267
+        py = int(g['Y']) + int(g['HEIGHT']) - 217
+        gui.run('mousemove', str(px - 15), str(py - 6))
+        time.sleep(0.4)
+        gui.run('mousemove', str(px), str(py))
+        time.sleep(0.4)
+        gui.run('click', '1')
+        time.sleep(1.5)
+        approved = gui.shot('reads-approved')
+        seen = gui.text(approved)
+        note(f'approve attempt {attempt} at ({px},{py}): approved={"approved for this window" in seen}')
+        if 'approved for this window' in seen:
+            break
     if 'approved for this window' not in gui.text(approved):
-        raise RuntimeError('Project reads were not approved')
+        raise RuntimeError('Project reads were not approved after 4 clicks, see reads-approved PNGs')
     placeholder = [w for w in gui.words(approved) if w['text'].lower().strip('.,:;') == 'anything' and int(w['top']) > 550]
     if not placeholder:
         raise RuntimeError('Composer placeholder not found')
