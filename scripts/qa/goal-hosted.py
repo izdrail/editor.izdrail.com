@@ -98,7 +98,10 @@ try:
         if 'goal done' in text or 'exited 0' in text:
             done = True
             break
-        if 'apply all hunks' in text:
+        # Round 2 (run 46521373159): OCR dropped the green "Apply all hunks"
+        # button but still read "Apply accepted hunks" under the card, which
+        # applies the same accepted hunk. Detect either, click either.
+        if 'apply all hunks' in text or 'apply accepted hunks' in text:
             # Proposal pending. Nothing may be on disk before Apply.
             if target.read_text() not in (BROKEN, 'state: half-fixed\n'):
                 raise RuntimeError('Disk changed before Apply: ' + repr(target.read_text()))
@@ -110,7 +113,10 @@ try:
                     saw_pending_refusal = True
                     note('PENDING_REFUSAL seen')
                 path = gui.shot('after-refusal')
-            gui.click_phrase(path, 'apply all hunks')
+            try:
+                gui.click_phrase(path, 'apply all hunks')
+            except RuntimeError:
+                gui.click_phrase(path, 'apply accepted hunks')
             time.sleep(2)
             gui.shot('applied-unsaved')
             if not saw_unsaved_refusal:
