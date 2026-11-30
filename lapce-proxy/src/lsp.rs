@@ -153,6 +153,7 @@ impl Client {
                                 reader_core.notification(
                                     CoreNotification::PublishDiagnostics {
                                         diagnostics,
+                                        source: Some(name.clone()),
                                     },
                                 );
                             }
@@ -631,6 +632,7 @@ impl Manager {
                                                                 vec![],
                                                                 None,
                                                             ),
+                                                            source: Some(stopped.clone()),
                                                         },
                                                     );
                                                 }
@@ -1410,7 +1412,7 @@ mod tests {
             if let Ok(lapce_rpc::core::CoreRpc::Notification(notification)) =
                 core.rx().recv_timeout(Duration::from_millis(100))
             {
-                if let CoreNotification::PublishDiagnostics { diagnostics } =
+                if let CoreNotification::PublishDiagnostics { diagnostics, .. } =
                     *notification
                 {
                     if diagnostics.uri == uri && !diagnostics.diagnostics.is_empty()
@@ -1489,7 +1491,7 @@ mod dispatch_tests {
                         ));
                         completion = true;
                     }
-                    CoreNotification::PublishDiagnostics { diagnostics: d } => {
+                    CoreNotification::PublishDiagnostics { diagnostics: d, .. } => {
                         assert_eq!(d.diagnostics[0].message, "mock diagnostic");
                         diagnostics = true;
                     }

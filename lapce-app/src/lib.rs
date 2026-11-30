@@ -45,6 +45,7 @@ pub mod color_swatch;
 pub mod command;
 pub mod completion;
 pub mod completion_rank;
+pub mod diagnostic_merge;
 pub mod completion_sources;
 pub mod component_index;
 pub mod component_usages;
