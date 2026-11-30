@@ -276,6 +276,23 @@ impl SettingsData {
                 }
             }
 
+            // Languages: header-only section; its panel is php_settings_view.
+            {
+                let pos = cx.create_rw_signal(Point::new(0.0, item_height_accum));
+                data_items.push_back(SettingsItem {
+                    kind: "Languages".to_string(),
+                    name: "".to_string(),
+                    field: "".to_string(),
+                    filter_text: "languages php phpantom language server".to_string(),
+                    description: "".to_string(),
+                    value: SettingsValue::Empty,
+                    serde_value: Value::Null,
+                    pos,
+                    size: size_signal("Languages", ""),
+                    header: true,
+                });
+                data_kinds.push_back(("Languages".to_string(), pos));
+            }
             filtered_items.set(data_items.clone());
             items.set(data_items);
 
@@ -692,6 +709,8 @@ fn settings_item_view(
         )).style(|s| s.flex_col().width_pct(100.0).flex_shrink(0.0).gap(AI_PANEL_GAP)).into_any()
     } else if item.header && item.kind.eq_ignore_ascii_case("debug") {
         debug_connection_view(settings_data.common.clone()).into_any()
+    } else if item.header && item.kind == "Languages" {
+        crate::php_settings::php_settings_view(settings_data.common.clone()).into_any()
     } else {
         empty().into_any()
     };
@@ -1825,7 +1844,7 @@ fn ai_model_download_view(
     )).style(move |s|s.flex_col().flex_shrink(0.0).gap(8.0).padding_bottom(18.0).font_size(config.get().ui.font_size() as f32))
 }
 
-fn ai_button_style(
+pub(crate) fn ai_button_style(
     s: floem::style::Style,
     config: ReadSignal<Arc<LapceConfig>>,
 ) -> floem::style::Style {

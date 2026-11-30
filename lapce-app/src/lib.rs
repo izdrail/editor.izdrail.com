@@ -134,6 +134,7 @@ pub mod route_index;
 pub mod route_names;
 pub mod schema_hover;
 pub mod seeder_refs;
+pub mod php_settings;
 pub mod settings;
 pub mod snippet;
 pub mod source_control;
