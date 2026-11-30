@@ -48,7 +48,10 @@ try:
     gui.run('mousemove', str(int(a['left']) + int(a['width']) // 2), str(int(a['top']) + int(a['height']) // 2), 'click', '1')
     time.sleep(1)
     initial = gui.shot('act-mode')
-    gui.click_word(initial, 'Approve')
+    # The 'Approve' link sits at image (1029,598) of the 1313x875 capture, 267px
+    # from the window's right edge and 217px from its bottom. OCR click_word
+    # reported success in run 46466930956 but the row still read "not approved".
+    gui.click_window(267, 217)
     time.sleep(1)
     approved = gui.shot('reads-approved')
     if 'approved for this window' not in gui.text(approved):
