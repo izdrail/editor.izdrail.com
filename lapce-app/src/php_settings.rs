@@ -69,6 +69,14 @@ pub(crate) fn features_label(status: &LspProviderStatus) -> String {
     }
 }
 
+/// The 45s watchdog fires only when its request is still the newest (a later
+/// request, or the panel's cleanup, bumps the sequence) and the panel is
+/// still busy. `busy` is None once the panel's signals are disposed with it,
+/// so a late timer on a filtered-away panel is a no-op instead of a panic.
+fn watchdog_due(armed: u64, current: u64, busy: Option<bool>) -> bool {
+    current == armed && busy == Some(true)
+}
+
 fn request(
     common: Rc<CommonData>,
     action: &'static str,
@@ -87,13 +95,26 @@ fn request(
     let watchdog_seq = seq.clone();
     let send = create_ext_action(
         scope,
-        move |result: Result<ProxyResponse, RpcError>| match result {
+        move |result: Result<ProxyResponse, RpcError>| {
+            // A reply can land after the panel was disposed (settings search
+            // can filter it away): ignore it. Signal writes would already be
+            // harmless no-ops, but a settling reply must not re-arm the poll
+            // chain for a dead panel.
+            if busy.try_get_untracked().is_none() {
+                return;
+            }
+            match result {
             Ok(ProxyResponse::LspProviderStatusResponse { status: next }) => {
                 let settling = next.enabled && next.state == "stopped" && polls > 0;
                 status.set(Some(next));
                 note.set(String::new());
                 if settling {
                     exec_after(Duration::from_millis(1000), move |_| {
+                        // Stop polling when the panel is gone: its signals
+                        // are disposed with it and read as None.
+                        if busy.try_get_untracked().is_none() {
+                            return;
+                        }
                         request(
                             common.clone(),
                             "status",
@@ -116,10 +137,14 @@ fn request(
                 note.set(format!("Language server request failed: {}", error.message));
                 busy.set(false);
             }
+            }
         },
     );
     exec_after(Duration::from_secs(45), move |_| {
-        if watchdog_seq.get() == armed && busy.get_untracked() {
+        // The panel may be disposed while this timer is armed: cleanup bumps
+        // the sequence, and a disposed busy signal reads as None. Both make
+        // this a no-op; neither panics.
+        if watchdog_due(armed, watchdog_seq.get(), busy.try_get_untracked()) {
             busy.set(false);
             note.set(
                 "No answer from the language server manager; it may still be installing PHPantom. Try again."
@@ -143,6 +168,7 @@ pub fn php_settings_view(common: Rc<CommonData>) -> impl View {
     let restart_common = common.clone();
     let toggle_seq = seq.clone();
     let restart_seq = seq.clone();
+    let cleanup_seq = seq.clone();
     let wrap = |s: floem::style::Style| {
         s.max_width_pct(100.0)
             .text_overflow(floem::style::TextOverflow::Wrap)
@@ -229,6 +255,12 @@ pub fn php_settings_view(common: Rc<CommonData>) -> impl View {
             .style(wrap),
     ))
     .style(|s| s.flex_col().gap(10.0).padding_vert(12.0).width_pct(100.0))
+    .on_cleanup(move || {
+        // Disarm every watchdog this panel armed (settings search can filter
+        // the panel away while a request is in flight): the timers compare
+        // against the sequence and no-op once it has moved on.
+        cleanup_seq.set(cleanup_seq.get() + 1);
+    })
 }
 
 #[cfg(test)]
@@ -272,6 +304,34 @@ mod tests {
         );
         off.active_provider = None;
         assert!(takeover_label(&off).unwrap().contains("No PHP language server"));
+    }
+
+    #[test]
+    fn watchdog_fires_only_for_the_newest_request_on_a_live_busy_panel() {
+        assert!(watchdog_due(5, 5, Some(true)));
+        // A later request bumped the sequence.
+        assert!(!watchdog_due(5, 6, Some(true)));
+        // Panel cleanup bumps the sequence the same way.
+        assert!(!watchdog_due(5, 7, Some(true)));
+        // Panel idle: nothing to unstick.
+        assert!(!watchdog_due(5, 5, Some(false)));
+        // Panel disposed with its signals: no-op, never a panic.
+        assert!(!watchdog_due(5, 5, None));
+    }
+
+    #[test]
+    fn disposed_panel_signals_read_as_none_and_writes_noop() {
+        let parent = floem::reactive::Scope::new();
+        let child = parent.create_child();
+        let busy = child.create_rw_signal(true);
+        let note = child.create_rw_signal(String::new());
+        child.dispose();
+        assert_eq!(busy.try_get_untracked(), None);
+        // Writes on disposed signals are no-ops (floem reactive write.rs:
+        // set/update go through `if let Some(signal) = id.signal()`), so the
+        // reply callback never panics after the panel is gone.
+        busy.set(false);
+        note.set("late reply".to_string());
     }
 
     #[test]
