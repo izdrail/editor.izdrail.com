@@ -388,12 +388,32 @@ fn ai_settings_section(kind: &str) -> &str {
     }
 }
 
-/// Headers whose row renders the section's whole panel, mirroring
-/// settings_item_view. A search match on one of these reveals the header
-/// even with no child rows; any other matching-but-empty section heading
-/// stays hidden.
+/// The panel a section header row renders, if any. The single source for
+/// both settings_item_view's dispatch and the search reveals_alone flag,
+/// so a new header-only section is searchable the day it is added.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HeaderPanel {
+    Ai,
+    Debug,
+    Languages,
+}
+
+fn header_panel(kind: &str) -> Option<HeaderPanel> {
+    if kind == "AI" {
+        Some(HeaderPanel::Ai)
+    } else if kind.eq_ignore_ascii_case("debug") {
+        Some(HeaderPanel::Debug)
+    } else if kind == "Languages" {
+        Some(HeaderPanel::Languages)
+    } else {
+        None
+    }
+}
+
+/// A search match on a panel header reveals the header even with no child
+/// rows; any other matching-but-empty section heading stays hidden.
 fn header_renders_panel(kind: &str) -> bool {
-    kind == "Languages" || kind == "AI" || kind.eq_ignore_ascii_case("debug")
+    header_panel(kind).is_some()
 }
 
 /// One searchable row per settings item: (is_header, text, reveals_alone).
@@ -471,7 +491,10 @@ fn settings_search_indices(rows: &[(bool, String, bool)], pattern: &str) -> Vec<
 
 #[cfg(test)]
 mod settings_search_tests {
-    use super::{settings_search_indices, settings_search_row};
+    use super::{
+        HeaderPanel, header_panel, header_renders_panel,
+        settings_search_indices, settings_search_row,
+    };
     fn rows() -> Vec<(bool,String,bool)> { [(true,"Editor"),(false,"pairing bracket"),(false,"font size"),(true,"AI"),(false,"model endpoint"),(true,"Empty plugin")].into_iter().map(|(h,t)|(h,t.into(),false)).collect() }
     #[test] fn unmatched_search_has_no_orphan_headers() { assert!(settings_search_indices(&rows(),"unknown setting").is_empty()); }
     #[test] fn matching_rows_keep_only_their_own_header() { assert_eq!(settings_search_indices(&rows(),"FONT"),vec![0,2]); assert_eq!(settings_search_indices(&rows(),"endpoint"),vec![3,4]); }
@@ -496,6 +519,29 @@ mod settings_search_tests {
         ];
         assert_eq!(settings_search_indices(&rows, "phpantom"), vec![0]);
         assert_eq!(settings_search_indices(&rows, "php"), vec![0]);
+    }
+    #[test] fn panel_header_with_matching_children_is_emitted_once() {
+        // A panel header that matches AND has matching child rows must
+        // appear exactly once, before its children.
+        let rows = vec![
+            settings_search_row(true, "Languages", "languages php phpantom language server"),
+            settings_search_row(false, "Enable PHPantom language server", "enable phpantom language server"),
+        ];
+        assert_eq!(settings_search_indices(&rows, "php"), vec![0, 1]);
+        assert_eq!(settings_search_indices(&rows, "phpantom"), vec![0, 1]);
+    }
+    #[test] fn panel_dispatch_and_search_flag_agree() {
+        // The view and the search flag read one mapping, so they cannot
+        // drift; pin the historical dispatch casing.
+        assert_eq!(header_panel("AI"), Some(HeaderPanel::Ai));
+        assert_eq!(header_panel("Debug"), Some(HeaderPanel::Debug));
+        assert_eq!(header_panel("debug"), Some(HeaderPanel::Debug));
+        assert_eq!(header_panel("Languages"), Some(HeaderPanel::Languages));
+        assert_eq!(header_panel("Editor"), None);
+        assert_eq!(header_panel("Core"), None);
+        assert_eq!(header_panel("Terminal"), None);
+        assert!(header_renders_panel("Languages"));
+        assert!(!header_renders_panel("Editor"));
     }
     #[test] fn empty_section_without_a_panel_stays_hidden() {
         // The suppression the "Empty plugin" case encodes is unchanged for
@@ -803,7 +849,8 @@ fn settings_item_view(
     let legacy_connection = item.kind == "ai-autocomplete"
         && matches!(item.field.as_str(), "backend" | "endpoint");
     // One AI section uses the ordinary settings scroll, not a nested viewport.
-    let connection_panel = if item.header && item.kind == "AI" {
+    let panel = if item.header { header_panel(&item.kind) } else { None };
+    let connection_panel = if matches!(panel, Some(HeaderPanel::Ai)) {
         stack((
             label(|| "Chat is the conversation panel. Autocomplete is inline code suggestions. They use separate models; both default to local inference.".to_string())
                 .style(|s| s.max_width_pct(100.0).flex_shrink(0.0)
@@ -829,9 +876,9 @@ fn settings_item_view(
             ai_download_view(settings_data.common.clone()),
             curated_models_view(settings_data.common.clone()),
         )).style(|s| s.flex_col().width_pct(100.0).flex_shrink(0.0).gap(AI_PANEL_GAP)).into_any()
-    } else if item.header && item.kind.eq_ignore_ascii_case("debug") {
+    } else if matches!(panel, Some(HeaderPanel::Debug)) {
         debug_connection_view(settings_data.common.clone()).into_any()
-    } else if item.header && item.kind == "Languages" {
+    } else if matches!(panel, Some(HeaderPanel::Languages)) {
         crate::php_settings::php_settings_view(settings_data.common.clone()).into_any()
     } else {
         empty().into_any()
