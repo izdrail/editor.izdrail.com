@@ -1410,6 +1410,30 @@ mod phpantom_install_tests {
     }
 
     #[test]
+    fn replaced_binary_is_rehashed() {
+        // Cached good, then the file is replaced with the SAME length and
+        // wrong content: the (path, mtime, len) cache key must miss and the
+        // hash decides again. The launch path re-hashes unconditionally, so
+        // even a same-mtime swap is caught before the binary ever runs.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("phpantom_lsp");
+        std::fs::write(&path, b"the pinned bytes!").unwrap();
+        let hash = file_sha256(&path).unwrap();
+        assert!(super::phpantom_binary_verified(&path, &hash));
+        std::fs::write(&path, b"the swapped bytes").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(
+                std::time::SystemTime::UNIX_EPOCH
+                    + std::time::Duration::from_secs(1_700_000_000),
+            )
+            .unwrap();
+        assert!(!super::phpantom_binary_verified(&path, &hash));
+    }
+
+    #[test]
     fn no_auto_install_asset_or_directory_needs_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("phpantom_lsp");
