@@ -1414,12 +1414,11 @@ mod tests {
             {
                 if let CoreNotification::PublishDiagnostics { diagnostics, .. } =
                     *notification
+                    && diagnostics.uri == uri
+                    && !diagnostics.diagnostics.is_empty()
                 {
-                    if diagnostics.uri == uri && !diagnostics.diagnostics.is_empty()
-                    {
-                        found = true;
-                        break;
-                    }
+                    found = true;
+                    break;
                 }
             }
         }
