@@ -56,6 +56,13 @@ pub fn publish(path: &Path, source: String, diagnostics: Vec<Diagnostic>) -> Vec
     })
 }
 
+/// Forget every server slot for `path` (document closed).
+pub fn clear(path: &Path) {
+    SLOTS.with(|slots| {
+        slots.borrow_mut().remove(path);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,6 +74,13 @@ mod tests {
             message: message.into(),
             ..Default::default()
         }
+    }
+    #[test]
+    fn clear_forgets_all_slots_for_a_path() {
+        let p = Path::new("/t/e.php");
+        publish(p, "a".into(), vec![diag(1, "x")]);
+        clear(p);
+        assert!(publish(p, "b".into(), vec![]).is_empty());
     }
     #[test]
     fn two_sources_both_show() {

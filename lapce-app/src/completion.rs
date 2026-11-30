@@ -697,10 +697,15 @@ fn merge_key(row: &ScoredCompletionItem) -> (MergeKind, String) {
 }
 
 /// Drop a native item only when a server item names the same target AND the
-/// edit stays correct: the server item carries its own `use` edit, or the
-/// native item needs none. A native item that carries the import while the
-/// server item has none is kept, so the short name never lands without its
-/// import. The two edits are never merged or applied together.
+/// result stays correct:
+///  - the server item carries its own `use` edit (it owns the import), or
+///  - the native item is a short name with no edit (already imported or in the
+///    same namespace), so the server's short name is equally correct.
+/// A native item that carries the import, or that inserts an absolute `\Fqcn`
+/// because the import planner was unsure, is kept when the server item has no
+/// edit: the server's bare short name could land without any import. That can
+/// show a duplicate row, which is safe; a wrong insert is not. The two edits
+/// are never merged or applied together.
 fn dedupe_native_lsp(all: Vec<ScoredCompletionItem>) -> Vec<ScoredCompletionItem> {
     let has_edit = |row: &ScoredCompletionItem| {
         row.item
@@ -751,7 +756,14 @@ fn dedupe_native_lsp(all: Vec<ScoredCompletionItem>) -> Vec<ScoredCompletionItem
                 return false;
             }
             match lsp.get(&merge_key(i)) {
-                Some(server_has_edit) => has_edit(i) && !server_has_edit,
+                Some(server_has_edit) => {
+                    let absolute = i
+                        .item
+                        .insert_text
+                        .as_deref()
+                        .is_some_and(|text| text.starts_with('\\'));
+                    !*server_has_edit && (has_edit(i) || absolute)
+                }
                 None => true,
             }
         })
@@ -1848,6 +1860,13 @@ mod native_lsp_merge_tests {
             },
         )
     }
+    /// Native class whose short name is already usable (imported or same
+    /// namespace): short insert text, no edit.
+    fn native_short_class(fqcn: &str, short: &str) -> ScoredCompletionItem {
+        let mut item = native_class(fqcn, short, false);
+        item.item.insert_text = Some(short.into());
+        item
+    }
     fn native_method(name: &str) -> ScoredCompletionItem {
         row(
             CompletionSource::Native,
@@ -1913,10 +1932,30 @@ mod native_lsp_merge_tests {
         assert_eq!(lsp.item.additional_text_edits.as_ref().unwrap().len(), 1);
     }
     #[test]
-    fn native_without_import_is_dropped_for_a_matching_server_item() {
+    fn short_native_without_edit_is_dropped_for_a_server_item() {
+        let out = dedupe_native_lsp(vec![
+            native_short_class("App\\User", "User"),
+            lsp_class("App\\User", "User", false),
+        ]);
+        assert_eq!(count(&out, CompletionSource::Native), 0);
+        assert_eq!(count(&out, CompletionSource::Lsp), 1);
+    }
+    #[test]
+    fn absolute_native_is_kept_when_the_server_item_has_no_import() {
+        // The planner was unsure and inserted \App\User. The server would
+        // insert a bare `User` with no import, so the native row must stay.
         let out = dedupe_native_lsp(vec![
             native_class("App\\User", "User", false),
             lsp_class("App\\User", "User", false),
+        ]);
+        assert_eq!(count(&out, CompletionSource::Native), 1);
+        assert_eq!(count(&out, CompletionSource::Lsp), 1);
+    }
+    #[test]
+    fn absolute_native_is_dropped_when_the_server_item_has_the_import() {
+        let out = dedupe_native_lsp(vec![
+            native_class("App\\User", "User", false),
+            lsp_class("App\\User", "User", true),
         ]);
         assert_eq!(count(&out, CompletionSource::Native), 0);
     }

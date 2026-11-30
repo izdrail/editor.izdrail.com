@@ -3759,6 +3759,17 @@ impl EditorData {
                     {
                         return;
                     }
+                    // Servers often deliver additionalTextEdits only in the
+                    // resolved item: check those too against the session
+                    // snapshot before anything is applied.
+                    if source_guard.is_none()
+                        && editor.doc().projection.get_untracked().is_none()
+                        && !editor.lsp_additional_edits_valid(snapshot, &item)
+                    {
+                        tracing::debug!("stale resolved completion edit refused; re-requesting");
+                        editor.update_completion(true);
+                        return;
+                    }
                     if let Some(guard) = source_guard {
                         editor.common.internal_command.send(
                             InternalCommand::ApplyProjectionCompletion {
@@ -5008,6 +5019,20 @@ impl EditorData {
         let end_offset = buffer.next_code_boundary(offset);
         let selection = Selection::region(start_offset, end_offset);
 
+        // Servers such as PHPantom send `insertText` with a snippet format and
+        // no textEdit (`make()$0`). Expand it like the textEdit path does
+        // instead of inserting the tabstops as text.
+        if text_format == lsp_types::InsertTextFormat::SNIPPET {
+            if let Some(snippet) = item.insert_text.as_deref() {
+                self.completion_apply_snippet(
+                    snippet,
+                    &selection,
+                    additional_edit,
+                    start_offset,
+                )?;
+                return Ok(());
+            }
+        }
         self.do_edit(
             &selection,
             &[
