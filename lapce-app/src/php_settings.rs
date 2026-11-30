@@ -1,7 +1,7 @@
 //! Settings > Languages: PHP language intelligence (PHPantom). The panel only
 //! talks to the proxy's provider control; the global language-servers.toml
 //! stays the single source of truth for the enable flag.
-use std::{rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc, time::Duration};
 
 use floem::{
     View,
@@ -76,9 +76,15 @@ fn request(
     note: RwSignal<String>,
     busy: RwSignal<bool>,
     polls: u32,
+    seq: Rc<Cell<u64>>,
 ) {
     let scope = common.scope;
     let proxy = common.proxy.clone();
+    // Watchdog: if the manager never answers, the panel must not stay busy
+    // forever. A newer request disarms this timer by bumping the sequence.
+    seq.set(seq.get() + 1);
+    let armed = seq.get();
+    let watchdog_seq = seq.clone();
     let send = create_ext_action(
         scope,
         move |result: Result<ProxyResponse, RpcError>| match result {
@@ -95,6 +101,7 @@ fn request(
                             note,
                             busy,
                             polls - 1,
+                            seq.clone(),
                         );
                     });
                 } else {
@@ -111,6 +118,15 @@ fn request(
             }
         },
     );
+    exec_after(Duration::from_secs(45), move |_| {
+        if watchdog_seq.get() == armed && busy.get_untracked() {
+            busy.set(false);
+            note.set(
+                "No answer from the language server manager; it may still be installing PHPantom. Try again."
+                    .into(),
+            );
+        }
+    });
     proxy.lsp_provider_control(action, PROVIDER, move |result| send(result));
 }
 
@@ -119,11 +135,14 @@ pub fn php_settings_view(common: Rc<CommonData>) -> impl View {
     let status = create_rw_signal(None::<LspProviderStatus>);
     let note = create_rw_signal(String::new());
     let busy = create_rw_signal(false);
+    let seq = Rc::new(Cell::new(0u64));
     busy.set(true);
-    request(common.clone(), "status", status, note, busy, 0);
+    request(common.clone(), "status", status, note, busy, 0, seq.clone());
 
     let toggle_common = common.clone();
     let restart_common = common.clone();
+    let toggle_seq = seq.clone();
+    let restart_seq = seq.clone();
     let wrap = |s: floem::style::Style| {
         s.max_width_pct(100.0)
             .text_overflow(floem::style::TextOverflow::Wrap)
@@ -154,6 +173,7 @@ pub fn php_settings_view(common: Rc<CommonData>) -> impl View {
                 note,
                 busy,
                 SETTLE_POLLS,
+                toggle_seq.clone(),
             );
         })
         .style(|s| s.items_center().gap(8.0)),
@@ -200,6 +220,7 @@ pub fn php_settings_view(common: Rc<CommonData>) -> impl View {
                     note,
                     busy,
                     SETTLE_POLLS,
+                    restart_seq.clone(),
                 );
             })
             .style(move |s| ai_button_style(s, config)),
