@@ -61,10 +61,24 @@ pub struct RevSnapshot {
 }
 
 pub fn hash_text(text: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
+    hash_chunks(std::iter::once(text), text.len())
+}
+
+/// Hash of `len` bytes delivered as chunks. The length is part of the hash and
+/// the bytes are streamed, so rope chunk boundaries do not change the result
+/// and no String is built.
+pub fn hash_chunks<'a>(chunks: impl Iterator<Item = &'a str>, len: usize) -> u64 {
+    use std::hash::Hasher;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut hasher);
+    hasher.write_usize(len);
+    for chunk in chunks {
+        hasher.write(chunk.as_bytes());
+    }
     hasher.finish()
+}
+
+fn prefix_hash_of(buffer: &lapce_core::buffer::Buffer, line_start: usize) -> u64 {
+    hash_chunks(buffer.text().iter_chunks(0..line_start), line_start)
 }
 
 impl RevSnapshot {
@@ -77,7 +91,7 @@ impl RevSnapshot {
         Self {
             rev: buffer.rev(),
             line_start,
-            prefix_hash: hash_text(&buffer.slice_to_cow(0..line_start)),
+            prefix_hash: prefix_hash_of(buffer, line_start),
         }
     }
 
@@ -99,7 +113,7 @@ impl RevSnapshot {
         {
             return false;
         }
-        let current = hash_text(&buffer.slice_to_cow(0..self.line_start));
+        let current = prefix_hash_of(buffer, self.line_start);
         self.evaluate(self.rev.wrapping_add(1), Some(current), edit_ends)
     }
 
@@ -1946,6 +1960,36 @@ mod rev_snapshot_tests {
     fn an_edit_ending_on_or_after_the_cursor_line_is_refused() {
         assert!(snap().evaluate(9, Some(hash_text("above")), &[40]));
         assert!(!snap().evaluate(9, Some(hash_text("above")), &[41]));
+    }
+    #[test]
+    fn typing_earlier_on_the_cursor_line_keeps_an_edit_above_valid() {
+        // Lines above are untouched, so the hash is unchanged and the use
+        // edit (ending above the line) still applies.
+        assert!(snap().evaluate(7, Some(hash_text("above")), &[10]));
+    }
+    #[test]
+    fn an_edit_on_or_below_the_cursor_line_after_a_keystroke_is_refused() {
+        // A method-stub or inline edit that ends past the line start is safe
+        // only while the buffer is unchanged.
+        assert!(!snap().evaluate(6, Some(hash_text("above")), &[55]));
+        assert!(snap().evaluate(5, Some(hash_text("above")), &[55]));
+    }
+    #[test]
+    fn inserting_or_deleting_a_line_above_is_refused() {
+        assert!(!snap().evaluate(6, Some(hash_text("abov")), &[10]));
+        assert!(!snap().evaluate(6, Some(hash_text("above\n")), &[10]));
+    }
+    #[test]
+    fn edit_above_then_undo_applies_again() {
+        // Rev moved twice, but the text above is the same again.
+        assert!(snap().evaluate(7, Some(hash_text("above")), &[10]));
+    }
+    #[test]
+    fn multibyte_and_crlf_prefixes_hash_by_content_and_length() {
+        let text = "é\r\nuse A;\r\n";
+        assert_eq!(hash_text(text), hash_chunks(["é\r", "\nuse A;", "\r\n"].into_iter(), text.len()));
+        assert_ne!(hash_text(text), hash_text("e\r\nuse A;\r\n"));
+        assert_ne!(hash_text("a"), hash_text("a\0"));
     }
     #[test]
     fn an_uncomparable_prefix_is_refused() {

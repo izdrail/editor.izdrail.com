@@ -3717,7 +3717,12 @@ impl EditorData {
         self.cancel_completion();
         let doc = self.doc();
         if let Some(item) = item {
+            // Projected (Blade) sessions keep their own freshness check, the
+            // source guard: their edit ranges are in source coordinates, not
+            // in this buffer's.
             if item.source == crate::completion_sources::CompletionSource::Lsp
+                && source_guard.is_none()
+                && doc.projection.get_untracked().is_none()
                 && !self.lsp_additional_edits_valid(snapshot, &item.item)
             {
                 // The text above the cursor changed since the server
