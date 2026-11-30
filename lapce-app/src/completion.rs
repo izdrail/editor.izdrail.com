@@ -133,6 +133,46 @@ impl RevSnapshot {
     }
 }
 
+/// Whether one accept of a completion item may apply its edits now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AcceptGate {
+    /// Apply the item.
+    Apply,
+    /// The text above the cursor line changed since the session snapshot,
+    /// so positions computed at request time no longer apply: refuse the
+    /// accept and ask the server again (`update_completion(true)`).
+    RefuseReRequest,
+}
+
+/// The stale-edit gate shared by the accept path and the resolve callback
+/// in `Editor::select_completion`. Native items carry their own strict
+/// revision check (`native_php_revision`, enforced at apply); projected
+/// (Blade) sessions have the source guard. Every other source's
+/// `additionalTextEdits` are positions in the buffer at request time and
+/// are checked against the session snapshot.
+pub fn accept_gate(
+    source: CompletionSource,
+    has_source_guard: bool,
+    is_projection: bool,
+    snapshot: Option<RevSnapshot>,
+    buffer: &lapce_core::buffer::Buffer,
+    edit_ends: &[usize],
+) -> AcceptGate {
+    if source == CompletionSource::Native || has_source_guard || is_projection {
+        return AcceptGate::Apply;
+    }
+    match snapshot {
+        Some(snapshot) if !edit_ends.is_empty() => {
+            if snapshot.edits_still_valid(buffer, edit_ends) {
+                AcceptGate::Apply
+            } else {
+                AcceptGate::RefuseReRequest
+            }
+        }
+        _ => AcceptGate::Apply,
+    }
+}
+
 #[derive(Clone)]
 pub struct CompletionData {
     pub status: CompletionStatus,
@@ -661,18 +701,29 @@ fn merge_kind(item: &CompletionItem) -> MergeKind {
     }
 }
 
-/// Identity of a completion target: class-like items by fully qualified name,
-/// everything else by kind and member name. A server label such as `make()`
-/// matches the native label `make` through the server's filter text.
+/// The qualified name from a native item's
+/// `native PHP: {qualified} ({path})` detail. For a member this is
+/// `Class::member`; for a class-like symbol the FQCN.
+fn native_qualified(item: &CompletionItem) -> Option<&str> {
+    item.detail
+        .as_deref()
+        .and_then(|d| d.strip_prefix("native PHP: "))
+        .map(|d| d.split(" (").next().unwrap_or(d))
+}
+
+/// Identity of a completion target: class-like items by fully qualified name
+/// (never the bare label: the recorded server response offers four different
+/// `User` classes under one label), members by kind + class + member name
+/// (two classes can share a method name), everything else by kind and member
+/// name. A server label such as `make()` matches the native label `make`
+/// through the server's filter text.
 fn merge_key(row: &ScoredCompletionItem) -> (MergeKind, String) {
     let item = &row.item;
     let kind = merge_kind(item);
-    let key = if kind == MergeKind::Class {
+    if kind == MergeKind::Class {
         let fqcn = if row.source == CompletionSource::Native {
-            item.detail
-                .as_deref()
-                .and_then(|d| d.strip_prefix("native PHP: "))
-                .map(|d| d.split(" (").next().unwrap_or(d).to_owned())
+            native_qualified(item)
+                .map(str::to_owned)
                 .or_else(|| item.insert_text.clone())
         } else {
             item.data
@@ -682,18 +733,52 @@ fn merge_key(row: &ScoredCompletionItem) -> (MergeKind, String) {
                 .map(str::to_owned)
                 .or_else(|| item.detail.clone())
         };
-        fqcn.unwrap_or_else(|| item.label.clone())
+        let key = fqcn
+            .unwrap_or_else(|| item.label.clone())
             .trim_start_matches('\\')
-            .to_lowercase()
-    } else {
-        let name = item.filter_text.as_deref().unwrap_or(&item.label);
-        name.split('(')
-            .next()
-            .unwrap_or(name)
-            .trim_start_matches('$')
-            .to_lowercase()
-    };
-    (kind, key)
+            .to_lowercase();
+        return (kind, key);
+    }
+    let name = item.filter_text.as_deref().unwrap_or(&item.label);
+    let member = name
+        .split('(')
+        .next()
+        .unwrap_or(name)
+        .trim_start_matches('$')
+        .to_lowercase();
+    if kind == MergeKind::Callable {
+        // PHPantom sends the defining class in data.c and the member in
+        // data.m; a native row carries `Class::member` as the qualified
+        // name in its detail. Qualify when either side names its class,
+        // or `A::make` would merge with `B::make`.
+        let data = item.data.as_ref();
+        let class = data
+            .and_then(|data| data.get("c"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|c| !c.is_empty());
+        if let Some(class) = class {
+            let member = data
+                .and_then(|data| data.get("m"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_lowercase)
+                .unwrap_or(member);
+            return (
+                kind,
+                format!("{}::{member}", class.trim_start_matches('\\').to_lowercase()),
+            );
+        }
+        if row.source == CompletionSource::Native {
+            if let Some(qualified) = native_qualified(item) {
+                if qualified.contains("::") {
+                    return (
+                        kind,
+                        qualified.trim_start_matches('\\').to_lowercase(),
+                    );
+                }
+            }
+        }
+    }
+    (kind, member)
 }
 
 /// Drop a native item only when a server item names the same target AND the
@@ -1855,7 +1940,7 @@ mod native_lsp_merge_tests {
                 kind: Some(K::CLASS),
                 detail: Some(fqcn.into()),
                 additional_text_edits: if import { edit(&format!("use {fqcn};")) } else { None },
-                data: Some(serde_json::json!({"m": fqcn, "k": "class"})),
+                data: Some(serde_json::json!({"c": "", "m": fqcn, "k": "class"})),
                 ..Default::default()
             },
         )
@@ -1887,6 +1972,35 @@ mod native_lsp_merge_tests {
                 kind: Some(K::METHOD),
                 insert_text: Some(format!("{name}()$0")),
                 data: Some(serde_json::json!({"k": "method", "m": name})),
+                ..Default::default()
+            },
+        )
+    }
+    /// Native method whose detail carries the qualified `Class::member`,
+    /// as php_completion builds it.
+    fn native_method_in(fqcn_class: &str, name: &str) -> ScoredCompletionItem {
+        row(
+            CompletionSource::Native,
+            CompletionItem {
+                label: name.into(),
+                kind: Some(K::METHOD),
+                insert_text: Some(name.into()),
+                detail: Some(format!("native PHP: {fqcn_class}::{name} (src/x.php)")),
+                ..Default::default()
+            },
+        )
+    }
+    /// Server method row with the recorded PHPantom shape: the defining
+    /// class in data.c, the member in data.m.
+    fn lsp_method_in(fqcn_class: &str, name: &str) -> ScoredCompletionItem {
+        row(
+            CompletionSource::Lsp,
+            CompletionItem {
+                label: format!("{name}()"),
+                filter_text: Some(name.into()),
+                kind: Some(K::METHOD),
+                insert_text: Some(format!("{name}()$0")),
+                data: Some(serde_json::json!({"c": fqcn_class, "m": name, "k": "method"})),
                 ..Default::default()
             },
         )
@@ -1974,6 +2088,101 @@ mod native_lsp_merge_tests {
     fn native_items_are_unchanged_without_any_server_items() {
         let out = dedupe_native_lsp(vec![native_method("make"), native_class("App\\User", "User", true)]);
         assert_eq!(out.len(), 2);
+    }
+    #[test]
+    fn a_method_of_another_class_does_not_drop_the_native_method() {
+        // A::make (native) and B::make (server) are different targets:
+        // the merge key is (kind, class, member), not the member alone.
+        let out = dedupe_native_lsp(vec![
+            native_method_in("App\\A", "make"),
+            lsp_method_in("App\\B", "make"),
+        ]);
+        assert_eq!(count(&out, CompletionSource::Native), 1);
+        assert_eq!(count(&out, CompletionSource::Lsp), 1);
+    }
+    #[test]
+    fn same_class_method_drops_the_native_duplicate() {
+        let out = dedupe_native_lsp(vec![
+            native_method_in("App\\A", "make"),
+            lsp_method_in("App\\A", "make"),
+        ]);
+        assert_eq!(count(&out, CompletionSource::Native), 0);
+        assert_eq!(count(&out, CompletionSource::Lsp), 1);
+    }
+    #[test]
+    fn four_same_label_classes_key_by_fqcn() {
+        // Recorded PHPantom response: four classes share the label `User`.
+        // Class keys are FQCNs, never labels, so only the native App\User
+        // collapses into the server row that owns its import.
+        let out = dedupe_native_lsp(vec![
+            native_class("App\\User", "User", true),
+            lsp_class("App\\Other\\Use1", "Use1", true),
+            lsp_class("App\\User", "User", true),
+            lsp_class("http\\Client\\Curl\\User", "User", true),
+            lsp_class("Couchbase\\User", "User", true),
+        ]);
+        assert_eq!(count(&out, CompletionSource::Native), 0);
+        assert_eq!(count(&out, CompletionSource::Lsp), 4);
+    }
+    #[test]
+    fn keyword_class_row_keys_by_label_and_neither_row_is_dropped() {
+        // The recorded `class` keyword row: kind Keyword, no data. It
+        // cannot be FQCN-deduped and falls to the label-only path.
+        let server_keyword = row(
+            CompletionSource::Lsp,
+            CompletionItem {
+                label: "class".into(),
+                kind: Some(K::KEYWORD),
+                detail: Some("class-string".into()),
+                filter_text: Some("class".into()),
+                insert_text: Some("class".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            merge_key(&server_keyword),
+            (MergeKind::Other, "class".to_string())
+        );
+        // A native `class` constant (Foo::class) is a different kind of
+        // target: neither row is dropped.
+        let native_const = row(
+            CompletionSource::Native,
+            CompletionItem {
+                label: "class".into(),
+                kind: Some(K::CONSTANT),
+                insert_text: Some("class".into()),
+                ..Default::default()
+            },
+        );
+        let out = dedupe_native_lsp(vec![native_const, server_keyword]);
+        assert_eq!(out.len(), 2);
+    }
+    #[test]
+    fn recorded_server_use_edit_replaces_the_native_edit_not_adds_to_it() {
+        // The recorded PHPantom class row owns the import: the native row
+        // is dropped, so its own use edit is never applied in addition.
+        let mut server = lsp_class("App\\User", "User", true);
+        server.item.additional_text_edits = edit("\nuse App\\User;\n");
+        let out = dedupe_native_lsp(vec![native_class("App\\User", "User", true), server]);
+        assert_eq!(count(&out, CompletionSource::Native), 0);
+        let rows_with_edits = out
+            .iter()
+            .filter(|i| {
+                i.item
+                    .additional_text_edits
+                    .as_ref()
+                    .is_some_and(|edits| !edits.is_empty())
+            })
+            .count();
+        assert_eq!(rows_with_edits, 1);
+        let server = out
+            .iter()
+            .find(|i| i.source == CompletionSource::Lsp)
+            .unwrap();
+        assert_eq!(
+            server.item.additional_text_edits.as_ref().unwrap()[0].new_text,
+            "\nuse App\\User;\n"
+        );
     }
 }
 #[cfg(test)]
@@ -2116,6 +2325,145 @@ mod rev_snapshot_buffer_tests {
         let buffer = Buffer::new(TEXT);
         let snap = RevSnapshot::capture(&buffer, buffer.len());
         assert!(snap.edits_still_valid(&buffer, &[buffer.len()]));
+    }
+}
+
+#[cfg(test)]
+mod accept_gate_tests {
+    use super::*;
+    use lapce_core::{
+        buffer::{rope_text::RopeText, Buffer},
+        editor::EditType,
+        selection::Selection,
+    };
+
+    const TEXT: &str = "<?php\nnamespace App;\n\nMail::";
+
+    fn insert(buffer: &mut Buffer, at: usize, text: &str) {
+        buffer.edit(&[(&Selection::caret(at), text)], EditType::Other);
+    }
+    /// Where the recorded PHPantom `use` edit ends: line 2, col 0.
+    fn use_edit_ends(buffer: &Buffer) -> Vec<usize> {
+        vec![buffer.offset_of_line(2)]
+    }
+
+    #[test]
+    fn accept_path_refuses_after_an_edit_above_the_line() {
+        // The select_completion accept path: session snapshot taken, then
+        // the user inserts a line above the cursor. Nothing is applied; the
+        // caller re-requests (one update_completion(true) on that branch).
+        let mut buffer = Buffer::new(TEXT);
+        let snap = RevSnapshot::capture(&buffer, buffer.len());
+        let ends = use_edit_ends(&buffer);
+        insert(&mut buffer, 0, "// lead\n");
+        assert_eq!(
+            accept_gate(CompletionSource::Lsp, false, false, Some(snap), &buffer, &ends),
+            AcceptGate::RefuseReRequest
+        );
+    }
+    #[test]
+    fn accept_path_applies_when_only_the_cursor_line_changed() {
+        let mut buffer = Buffer::new(TEXT);
+        let snap = RevSnapshot::capture(&buffer, buffer.len());
+        let ends = use_edit_ends(&buffer);
+        let at = buffer.len();
+        insert(&mut buffer, at, "er");
+        assert_eq!(
+            accept_gate(CompletionSource::Lsp, false, false, Some(snap), &buffer, &ends),
+            AcceptGate::Apply
+        );
+    }
+    #[test]
+    fn accept_path_skips_native_guarded_and_projected_items() {
+        // Native items carry their own strict revision check; a source
+        // guard or a projection does its own freshness checking. All skip
+        // the gate even with a stale prefix.
+        let mut buffer = Buffer::new(TEXT);
+        let snap = RevSnapshot::capture(&buffer, buffer.len());
+        let ends = use_edit_ends(&buffer);
+        insert(&mut buffer, 0, "// lead\n");
+        assert_eq!(
+            accept_gate(CompletionSource::Native, false, false, Some(snap), &buffer, &ends),
+            AcceptGate::Apply
+        );
+        assert_eq!(
+            accept_gate(CompletionSource::Lsp, true, false, Some(snap), &buffer, &ends),
+            AcceptGate::Apply
+        );
+        assert_eq!(
+            accept_gate(CompletionSource::Lsp, false, true, Some(snap), &buffer, &ends),
+            AcceptGate::Apply
+        );
+    }
+    #[test]
+    fn second_request_in_the_same_session_after_an_edit_above_is_refused() {
+        // The session is kept across requests (same offset and path), so
+        // the SAME snapshot gates every item the session serves, from the
+        // first response and from a second request after the edit.
+        let mut buffer = Buffer::new(TEXT);
+        let snap = RevSnapshot::capture(&buffer, buffer.len());
+        let first_request_ends = use_edit_ends(&buffer);
+        insert(&mut buffer, 0, "// lead\n");
+        assert_eq!(
+            accept_gate(
+                CompletionSource::Lsp,
+                false,
+                false,
+                Some(snap),
+                &buffer,
+                &first_request_ends
+            ),
+            AcceptGate::RefuseReRequest
+        );
+        // The refusal starts a new session: its fresh snapshot applies
+        // edits at the current positions again (the use line moved down).
+        let snap2 = RevSnapshot::capture(&buffer, buffer.len());
+        let ends2 = vec![buffer.offset_of_line(3)];
+        assert_eq!(
+            accept_gate(CompletionSource::Lsp, false, false, Some(snap2), &buffer, &ends2),
+            AcceptGate::Apply
+        );
+    }
+    #[test]
+    fn resolve_callback_refuses_edits_that_arrive_only_on_resolve() {
+        // The listed item carried no edits, so the accept path had nothing
+        // to refuse; the resolved item brings the import edit (positions in
+        // request-time coordinates) and is gated against the same snapshot.
+        let mut buffer = Buffer::new(TEXT);
+        let snap = RevSnapshot::capture(&buffer, buffer.len());
+        let resolved_ends = use_edit_ends(&buffer);
+        insert(&mut buffer, 0, "// lead\n");
+        assert_eq!(
+            accept_gate(CompletionSource::Lsp, false, false, Some(snap), &buffer, &[]),
+            AcceptGate::Apply
+        );
+        assert_eq!(
+            accept_gate(
+                CompletionSource::Lsp,
+                false,
+                false,
+                Some(snap),
+                &buffer,
+                &resolved_ends
+            ),
+            AcceptGate::RefuseReRequest
+        );
+    }
+    #[test]
+    fn recorded_use_edit_lands_at_line_start_with_its_blank_line() {
+        // The recorded PHPantom edit: "\nuse App\\User;\n" inserted at
+        // line 2, col 0. The gate treats an edit ending at/before the
+        // cursor's line start as valid, and applying it keeps one blank
+        // line between the namespace and the use block.
+        let mut buffer = Buffer::new(TEXT);
+        let snap = RevSnapshot::capture(&buffer, buffer.len());
+        let at = buffer.offset_of_line(2);
+        assert!(snap.edits_still_valid(&buffer, &[at]));
+        insert(&mut buffer, at, "\nuse App\\User;\n");
+        assert_eq!(
+            buffer.to_string(),
+            "<?php\nnamespace App;\n\nuse App\\User;\n\nMail::"
+        );
     }
 }
 

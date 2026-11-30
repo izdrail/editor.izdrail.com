@@ -3666,29 +3666,35 @@ impl EditorData {
         })
     }
 
-    /// Server `additionalTextEdits` are positions in the buffer at request
-    /// time. True when they still apply to the current buffer.
-    fn lsp_additional_edits_valid(
+    /// The stale-edit gate for one accept of `item`, shared by the accept
+    /// path and the resolve callback. Server `additionalTextEdits` are
+    /// positions in the buffer at request time; the decision itself lives
+    /// in `crate::completion::accept_gate` (unit-tested there).
+    fn accept_gate_for(
         &self,
+        source: crate::completion_sources::CompletionSource,
+        has_source_guard: bool,
         snapshot: Option<crate::completion::RevSnapshot>,
         item: &CompletionItem,
-    ) -> bool {
-        let Some(edits) = item
-            .additional_text_edits
-            .as_ref()
-            .filter(|edits| !edits.is_empty())
-        else {
-            return true;
-        };
-        let Some(snapshot) = snapshot else {
-            return true;
-        };
-        self.doc().buffer.with_untracked(|buffer| {
-            let ends: Vec<usize> = edits
-                .iter()
+    ) -> crate::completion::AcceptGate {
+        let doc = self.doc();
+        let is_projection = doc.projection.get_untracked().is_some();
+        doc.buffer.with_untracked(|buffer| {
+            let ends: Vec<usize> = item
+                .additional_text_edits
+                .as_ref()
+                .into_iter()
+                .flatten()
                 .map(|edit| buffer.offset_of_position(&edit.range.end))
                 .collect();
-            snapshot.edits_still_valid(buffer, &ends)
+            crate::completion::accept_gate(
+                source,
+                has_source_guard,
+                is_projection,
+                snapshot,
+                buffer,
+                &ends,
+            )
         })
     }
 
@@ -3724,10 +3730,12 @@ impl EditorData {
             // (native_php_revision, enforced in apply). Every other source
             // goes through this gate, so a future source that sets
             // additionalTextEdits is never left ungated.
-            if item.source != crate::completion_sources::CompletionSource::Native
-                && source_guard.is_none()
-                && doc.projection.get_untracked().is_none()
-                && !self.lsp_additional_edits_valid(snapshot, &item.item)
+            if self.accept_gate_for(
+                item.source,
+                source_guard.is_some(),
+                snapshot,
+                &item.item,
+            ) == crate::completion::AcceptGate::RefuseReRequest
             {
                 // The text above the cursor changed since the server
                 // computed its import edit: applying it would land in the
@@ -3762,9 +3770,12 @@ impl EditorData {
                     // Servers often deliver additionalTextEdits only in the
                     // resolved item: check those too against the session
                     // snapshot before anything is applied.
-                    if source_guard.is_none()
-                        && editor.doc().projection.get_untracked().is_none()
-                        && !editor.lsp_additional_edits_valid(snapshot, &item)
+                    if editor.accept_gate_for(
+                        crate::completion_sources::CompletionSource::Lsp,
+                        source_guard.is_some(),
+                        snapshot,
+                        &item,
+                    ) == crate::completion::AcceptGate::RefuseReRequest
                     {
                         tracing::debug!("stale resolved completion edit refused; re-requesting");
                         editor.update_completion(true);
@@ -4378,6 +4389,14 @@ impl EditorData {
                 .as_ref()
                 .and_then(|(request, _)| request.context.clone());
             completion.request_id += 1;
+            // One snapshot covers every item this session can serve. Items
+            // are cached per input in input_items; both maps are cleared
+            // right here when a session starts, and late responses from an
+            // older session are dropped by request_id in receive(). Every
+            // request of a session goes out at a rev at or after this
+            // snapshot's rev, so "text above the cursor line unchanged
+            // since session start" implies "unchanged since any request of
+            // the session": one snapshot is enough, no per-item snapshots.
             completion.session_snapshot = Some(doc.buffer.with_untracked(|buffer| {
                 crate::completion::RevSnapshot::capture(buffer, offset)
             }));
@@ -4757,6 +4776,8 @@ impl EditorData {
             completion.input_items.clear();
             completion.local_items = locals;
             completion.request_id += 1;
+            // Same invariant as the main-session capture above: one
+            // snapshot covers every item this session can serve.
             completion.session_snapshot = Some(source.buffer.with_untracked(|buffer| {
                 crate::completion::RevSnapshot::capture(buffer, offset)
             }));
