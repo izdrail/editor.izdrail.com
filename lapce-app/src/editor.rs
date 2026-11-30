@@ -3666,6 +3666,32 @@ impl EditorData {
         })
     }
 
+    /// Server `additionalTextEdits` are positions in the buffer at request
+    /// time. True when they still apply to the current buffer.
+    fn lsp_additional_edits_valid(
+        &self,
+        snapshot: Option<crate::completion::RevSnapshot>,
+        item: &CompletionItem,
+    ) -> bool {
+        let Some(edits) = item
+            .additional_text_edits
+            .as_ref()
+            .filter(|edits| !edits.is_empty())
+        else {
+            return true;
+        };
+        let Some(snapshot) = snapshot else {
+            return true;
+        };
+        self.doc().buffer.with_untracked(|buffer| {
+            let ends: Vec<usize> = edits
+                .iter()
+                .map(|edit| buffer.offset_of_position(&edit.range.end))
+                .collect();
+            snapshot.edits_still_valid(buffer, &ends)
+        })
+    }
+
     pub fn select_completion(&self) {
         let source_guard = self
             .common
@@ -3684,9 +3710,23 @@ impl EditorData {
             .common
             .completion
             .with_untracked(|c| c.current_item().cloned());
+        let snapshot = self
+            .common
+            .completion
+            .with_untracked(|c| c.session_snapshot);
         self.cancel_completion();
         let doc = self.doc();
         if let Some(item) = item {
+            if item.source == crate::completion_sources::CompletionSource::Lsp
+                && !self.lsp_additional_edits_valid(snapshot, &item.item)
+            {
+                // The text above the cursor changed since the server
+                // computed its import edit: applying it would land in the
+                // wrong place. Refuse and ask the server again.
+                tracing::debug!("stale completion edit refused; re-requesting");
+                self.update_completion(true);
+                return;
+            }
             if item.source == crate::completion_sources::CompletionSource::Lsp
                 && item.item.data.is_some()
             {
@@ -4318,6 +4358,9 @@ impl EditorData {
                 .as_ref()
                 .and_then(|(request, _)| request.context.clone());
             completion.request_id += 1;
+            completion.session_snapshot = Some(doc.buffer.with_untracked(|buffer| {
+                crate::completion::RevSnapshot::capture(buffer, offset)
+            }));
             let start_pos = doc
                 .buffer
                 .with_untracked(|buffer| buffer.offset_to_position(start_offset));
@@ -4694,6 +4737,9 @@ impl EditorData {
             completion.input_items.clear();
             completion.local_items = locals;
             completion.request_id += 1;
+            completion.session_snapshot = Some(source.buffer.with_untracked(|buffer| {
+                crate::completion::RevSnapshot::capture(buffer, offset)
+            }));
             completion.request(
                 self.id(),
                 &self.common.proxy,

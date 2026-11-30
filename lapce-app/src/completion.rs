@@ -46,12 +46,87 @@ pub struct ScoredCompletionItem {
     pub show_on_empty: bool,
 }
 
+/// Where the buffer stood when a completion session started. Server items are
+/// kept across keystrokes, so their `additionalTextEdits` (positions in the
+/// buffer at request time) are applied only when the text above the cursor's
+/// line is unchanged and every edit ends before that line. Typing at or after
+/// the cursor keeps them valid; an edit above makes them wrong.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RevSnapshot {
+    pub rev: u64,
+    /// Offset of the start of the cursor's line at session start.
+    pub line_start: usize,
+    /// Hash of the text before `line_start`.
+    pub prefix_hash: u64,
+}
+
+pub fn hash_text(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl RevSnapshot {
+    pub fn capture(
+        buffer: &lapce_core::buffer::Buffer,
+        cursor: usize,
+    ) -> Self {
+        let offset = cursor.min(buffer.len());
+        let line_start = buffer.offset_of_line(buffer.line_of_offset(offset));
+        Self {
+            rev: buffer.rev(),
+            line_start,
+            prefix_hash: hash_text(&buffer.slice_to_cow(0..line_start)),
+        }
+    }
+
+    /// Whether `additionalTextEdits` ending at `edit_ends` (offsets in the
+    /// current buffer) still apply to the text they were computed for.
+    pub fn edits_still_valid(
+        &self,
+        buffer: &lapce_core::buffer::Buffer,
+        edit_ends: &[usize],
+    ) -> bool {
+        if buffer.rev() == self.rev {
+            return true;
+        }
+        // The old line start must still be a line start of the current text
+        // before the prefix is sliced (never slice inside a character).
+        if self.line_start > buffer.len()
+            || buffer.offset_of_line(buffer.line_of_offset(self.line_start))
+                != self.line_start
+        {
+            return false;
+        }
+        let current = hash_text(&buffer.slice_to_cow(0..self.line_start));
+        self.evaluate(self.rev.wrapping_add(1), Some(current), edit_ends)
+    }
+
+    /// Pure decision: `current_hash` is the hash of the current text before
+    /// `line_start`, or None when that text could not be compared.
+    pub fn evaluate(
+        &self,
+        current_rev: u64,
+        current_hash: Option<u64>,
+        edit_ends: &[usize],
+    ) -> bool {
+        if current_rev == self.rev {
+            return true;
+        }
+        current_hash == Some(self.prefix_hash)
+            && edit_ends.iter().all(|end| *end <= self.line_start)
+    }
+}
+
 #[derive(Clone)]
 pub struct CompletionData {
     pub status: CompletionStatus,
     /// The current request id. This is used to discard old requests.
     pub request_id: usize,
     pub source_guard: Option<crate::rename::SourceRenameGuard>,
+    /// Buffer state when this session started, for the stale-edit check.
+    pub session_snapshot: Option<RevSnapshot>,
     /// An input id that is used for keeping track of whether the input has changed.
     pub input_id: usize,
     // TODO: A `PathBuf` has the issue that the proxy may not have the same format.
@@ -99,6 +174,7 @@ impl CompletionData {
             status: CompletionStatus::Inactive,
             request_id: 0,
             source_guard: None,
+            session_snapshot: None,
             input_id: 0,
             path: PathBuf::new(),
             offset: 0,
@@ -190,6 +266,7 @@ impl CompletionData {
         }
         self.status = CompletionStatus::Inactive;
         self.source_guard = None;
+        self.session_snapshot = None;
         self.input_id = 0;
         self.latest_editor_id = None;
         self.active.set(0);
@@ -531,18 +608,101 @@ fn keeps_blade_snippets(path: &std::path::Path) -> bool {
 /// must not hide the directive snippet that expands the whole
 /// `@foreach ... @endforeach` block. Snippets still dedupe among
 /// themselves, and everywhere else the highest-priority source wins.
-fn dedupe_native_lsp(all: Vec<ScoredCompletionItem>) -> Vec<ScoredCompletionItem> {
-    let mut count = std::collections::HashMap::new();
-    for i in &all {
-        if i.source == CompletionSource::Native {
-            *count.entry(i.item.label.clone()).or_insert(0usize) += 1;
-        }
+/// Coarse symbol class used to match a native item with a server item.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum MergeKind {
+    Class,
+    Callable,
+    Property,
+    Constant,
+    Other,
+}
+
+fn merge_kind(item: &CompletionItem) -> MergeKind {
+    use lsp_types::CompletionItemKind as K;
+    let data_kind = item
+        .data
+        .as_ref()
+        .and_then(|data| data.get("k"))
+        .and_then(serde_json::Value::as_str);
+    match data_kind {
+        Some("class" | "interface" | "trait" | "enum") => return MergeKind::Class,
+        Some("method" | "function") => return MergeKind::Callable,
+        Some("property") => return MergeKind::Property,
+        Some("constant" | "enum_case") => return MergeKind::Constant,
+        _ => {}
     }
-    let lsp = all
-        .iter()
-        .filter(|i| i.source == CompletionSource::Lsp)
-        .map(|i| (i.item.label.clone(), i.item.insert_text.clone()))
-        .collect::<Vec<_>>();
+    match item.kind.as_ref() {
+        Some(k) if *k == K::CLASS || *k == K::INTERFACE || *k == K::ENUM || *k == K::STRUCT => {
+            MergeKind::Class
+        }
+        Some(k) if *k == K::METHOD || *k == K::FUNCTION || *k == K::CONSTRUCTOR => {
+            MergeKind::Callable
+        }
+        Some(k) if *k == K::FIELD || *k == K::PROPERTY || *k == K::VARIABLE => {
+            MergeKind::Property
+        }
+        Some(k) if *k == K::CONSTANT || *k == K::ENUM_MEMBER => MergeKind::Constant,
+        _ => MergeKind::Other,
+    }
+}
+
+/// Identity of a completion target: class-like items by fully qualified name,
+/// everything else by kind and member name. A server label such as `make()`
+/// matches the native label `make` through the server's filter text.
+fn merge_key(row: &ScoredCompletionItem) -> (MergeKind, String) {
+    let item = &row.item;
+    let kind = merge_kind(item);
+    let key = if kind == MergeKind::Class {
+        let fqcn = if row.source == CompletionSource::Native {
+            item.detail
+                .as_deref()
+                .and_then(|d| d.strip_prefix("native PHP: "))
+                .map(|d| d.split(" (").next().unwrap_or(d).to_owned())
+                .or_else(|| item.insert_text.clone())
+        } else {
+            item.data
+                .as_ref()
+                .and_then(|data| data.get("m"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| item.detail.clone())
+        };
+        fqcn.unwrap_or_else(|| item.label.clone())
+            .trim_start_matches('\\')
+            .to_lowercase()
+    } else {
+        let name = item.filter_text.as_deref().unwrap_or(&item.label);
+        name.split('(')
+            .next()
+            .unwrap_or(name)
+            .trim_start_matches('$')
+            .to_lowercase()
+    };
+    (kind, key)
+}
+
+/// Drop a native item only when a server item names the same target AND the
+/// edit stays correct: the server item carries its own `use` edit, or the
+/// native item needs none. A native item that carries the import while the
+/// server item has none is kept, so the short name never lands without its
+/// import. The two edits are never merged or applied together.
+fn dedupe_native_lsp(all: Vec<ScoredCompletionItem>) -> Vec<ScoredCompletionItem> {
+    let has_edit = |row: &ScoredCompletionItem| {
+        row.item
+            .additional_text_edits
+            .as_ref()
+            .is_some_and(|edits| !edits.is_empty())
+    };
+    // key -> does some server item with that key carry an import edit
+    let mut lsp: std::collections::HashMap<(MergeKind, String), bool> =
+        std::collections::HashMap::new();
+    for row in all.iter().filter(|row| row.source == CompletionSource::Lsp) {
+        let carries = has_edit(row);
+        lsp.entry(merge_key(row))
+            .and_modify(|v| *v |= carries)
+            .or_insert(carries);
+    }
     // Framework packs carry signatures and share the native source tier. Remove
     // only the same callable insertion, never distinct qualified native classes.
     let project = all
@@ -561,25 +721,25 @@ fn dedupe_native_lsp(all: Vec<ScoredCompletionItem>) -> Vec<ScoredCompletionItem
         .collect::<std::collections::HashSet<_>>();
     all.into_iter()
         .filter(|i| {
-            i.source != CompletionSource::Native
-                || (!(i
-                    .item
-                    .additional_text_edits
-                    .as_ref()
-                    .is_none_or(Vec::is_empty)
-                    && project.contains(&(
-                        i.item.label.clone(),
-                        i.item
-                            .insert_text
-                            .as_deref()
-                            .unwrap_or(&i.item.label)
-                            .to_owned(),
-                    )))
-                    && !lsp.iter().any(|server| {
-                        server.0 == i.item.label
-                            && (count.get(&i.item.label) == Some(&1)
-                                || server.1 == i.item.insert_text)
-                    }))
+            if i.source != CompletionSource::Native {
+                return true;
+            }
+            if !has_edit(i)
+                && project.contains(&(
+                    i.item.label.clone(),
+                    i.item
+                        .insert_text
+                        .as_deref()
+                        .unwrap_or(&i.item.label)
+                        .to_owned(),
+                ))
+            {
+                return false;
+            }
+            match lsp.get(&merge_key(i)) {
+                Some(server_has_edit) => has_edit(i) && !server_has_edit,
+                None => true,
+            }
         })
         .collect()
 }
@@ -1623,5 +1783,172 @@ mod project_guard_tests {
         assert!(!current(true, 1, 2, 2, 2, "ab", "ab"));
         assert!(!current(true, 1, 1, 2, 3, "ab", "ab"));
         assert!(!current(true, 1, 1, 2, 2, "ab", "abc"));
+    }
+}
+
+#[cfg(test)]
+mod native_lsp_merge_tests {
+    use super::*;
+    use lsp_types::CompletionItemKind as K;
+
+    fn row(source: CompletionSource, item: CompletionItem) -> ScoredCompletionItem {
+        ScoredCompletionItem {
+            item,
+            plugin_id: PluginId(0),
+            source,
+            score: 0,
+            label_score: 0,
+            indices: vec![],
+            show_on_empty: true,
+        }
+    }
+    fn edit(text: &str) -> Option<Vec<lsp_types::TextEdit>> {
+        Some(vec![lsp_types::TextEdit {
+            range: lsp_types::Range::default(),
+            new_text: text.into(),
+        }])
+    }
+    fn native_class(fqcn: &str, short: &str, import: bool) -> ScoredCompletionItem {
+        row(
+            CompletionSource::Native,
+            CompletionItem {
+                label: short.into(),
+                kind: Some(K::CLASS),
+                insert_text: Some(if import { short.into() } else { format!("\\{fqcn}") }),
+                additional_text_edits: if import { edit(&format!("use {fqcn};")) } else { None },
+                detail: Some(format!("native PHP: {fqcn} (src/x.php)")),
+                ..Default::default()
+            },
+        )
+    }
+    fn lsp_class(fqcn: &str, short: &str, import: bool) -> ScoredCompletionItem {
+        row(
+            CompletionSource::Lsp,
+            CompletionItem {
+                label: short.into(),
+                kind: Some(K::CLASS),
+                detail: Some(fqcn.into()),
+                additional_text_edits: if import { edit(&format!("use {fqcn};")) } else { None },
+                data: Some(serde_json::json!({"m": fqcn, "k": "class"})),
+                ..Default::default()
+            },
+        )
+    }
+    fn native_method(name: &str) -> ScoredCompletionItem {
+        row(
+            CompletionSource::Native,
+            CompletionItem {
+                label: name.into(),
+                kind: Some(K::METHOD),
+                insert_text: Some(name.into()),
+                ..Default::default()
+            },
+        )
+    }
+    fn lsp_method(name: &str) -> ScoredCompletionItem {
+        row(
+            CompletionSource::Lsp,
+            CompletionItem {
+                label: format!("{name}()"),
+                filter_text: Some(name.into()),
+                kind: Some(K::METHOD),
+                insert_text: Some(format!("{name}()$0")),
+                data: Some(serde_json::json!({"k": "method", "m": name})),
+                ..Default::default()
+            },
+        )
+    }
+    fn count(items: &[ScoredCompletionItem], source: CompletionSource) -> usize {
+        items.iter().filter(|i| i.source == source).count()
+    }
+
+    #[test]
+    fn server_method_label_with_parens_collapses_the_native_duplicate() {
+        let out = dedupe_native_lsp(vec![native_method("make"), lsp_method("make")]);
+        assert_eq!(count(&out, CompletionSource::Native), 0);
+        assert_eq!(count(&out, CompletionSource::Lsp), 1);
+    }
+    #[test]
+    fn same_short_name_with_two_fqcns_keeps_the_other_native_class() {
+        let out = dedupe_native_lsp(vec![
+            native_class("App\\Models\\User", "User", true),
+            native_class("Domain\\User", "User", true),
+            lsp_class("App\\Models\\User", "User", true),
+        ]);
+        assert_eq!(count(&out, CompletionSource::Native), 1);
+        assert!(out.iter().any(|i| i.source == CompletionSource::Native
+            && i.item.detail.as_deref().unwrap().contains("Domain\\User")));
+    }
+    #[test]
+    fn native_with_import_survives_a_server_item_without_one() {
+        let out = dedupe_native_lsp(vec![
+            native_class("App\\User", "User", true),
+            lsp_class("App\\User", "User", false),
+        ]);
+        assert_eq!(count(&out, CompletionSource::Native), 1);
+        assert_eq!(count(&out, CompletionSource::Lsp), 1);
+    }
+    #[test]
+    fn server_import_owns_the_edit_and_native_is_dropped() {
+        let out = dedupe_native_lsp(vec![
+            native_class("App\\User", "User", true),
+            lsp_class("App\\User", "User", true),
+        ]);
+        assert_eq!(count(&out, CompletionSource::Native), 0);
+        let lsp = out.iter().find(|i| i.source == CompletionSource::Lsp).unwrap();
+        assert_eq!(lsp.item.additional_text_edits.as_ref().unwrap().len(), 1);
+    }
+    #[test]
+    fn native_without_import_is_dropped_for_a_matching_server_item() {
+        let out = dedupe_native_lsp(vec![
+            native_class("App\\User", "User", false),
+            lsp_class("App\\User", "User", false),
+        ]);
+        assert_eq!(count(&out, CompletionSource::Native), 0);
+    }
+    #[test]
+    fn method_and_class_with_one_name_do_not_collide() {
+        let out = dedupe_native_lsp(vec![
+            native_class("App\\User", "User", false),
+            native_method("User"),
+            lsp_method("User"),
+        ]);
+        // The method duplicate goes, the native class stays (no server class).
+        assert_eq!(count(&out, CompletionSource::Native), 1);
+        assert_eq!(merge_kind(&out.iter().find(|i| i.source == CompletionSource::Native).unwrap().item), MergeKind::Class);
+    }
+    #[test]
+    fn native_items_are_unchanged_without_any_server_items() {
+        let out = dedupe_native_lsp(vec![native_method("make"), native_class("App\\User", "User", true)]);
+        assert_eq!(out.len(), 2);
+    }
+}
+#[cfg(test)]
+mod rev_snapshot_tests {
+    use super::*;
+    fn snap() -> RevSnapshot {
+        RevSnapshot { rev: 5, line_start: 40, prefix_hash: hash_text("above") }
+    }
+    #[test]
+    fn same_revision_always_applies() {
+        assert!(snap().evaluate(5, None, &[100]));
+    }
+    #[test]
+    fn typing_after_the_cursor_keeps_edits_above_valid() {
+        // Prefix unchanged, the use edit ends before the cursor's line.
+        assert!(snap().evaluate(9, Some(hash_text("above")), &[12]));
+    }
+    #[test]
+    fn an_edit_above_the_use_line_refuses_the_accept() {
+        assert!(!snap().evaluate(9, Some(hash_text("above changed")), &[12]));
+    }
+    #[test]
+    fn an_edit_ending_on_or_after_the_cursor_line_is_refused() {
+        assert!(snap().evaluate(9, Some(hash_text("above")), &[40]));
+        assert!(!snap().evaluate(9, Some(hash_text("above")), &[41]));
+    }
+    #[test]
+    fn an_uncomparable_prefix_is_refused() {
+        assert!(!snap().evaluate(9, None, &[12]));
     }
 }
