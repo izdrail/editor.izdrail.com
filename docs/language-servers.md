@@ -64,6 +64,46 @@ Managed npm launch is Linux/macOS only in this version. Windows needs direct
 commands such as node.exe plus the server script path; npm .cmd shims are not
 silently executed through a shell. Remote workspaces install/run on the proxy host.
 
+## PHPantom (default PHP provider)
+
+PHPantom (https://github.com/PHPantom-dev/phpantom_lsp, MIT) is the built-in,
+enabled-by-default PHP and Blade language server. Why: standalone Rust binary
+that speaks stdio LSP, needs no PHP, Composer or VS Code to run, embeds the PHP
+stubs, understands Composer autoloading, generics/`@template`, array shapes,
+Laravel/Blade and Symfony/Twig, and indexes in the background.
+
+- Version: pinned to 1.0.0 (tag commit 1a33211). Platforms: Linux and macOS
+  (x86_64, aarch64) and Windows (x86_64, aarch64). Other platforms: set
+  `command` of the `phpantom` entry to your own `phpantom_lsp`.
+- Install: downloaded on first use from the official GitHub release into the
+  editor data folder (`language-servers/phpantom/`). The archive and the
+  extracted executable are both checked against pinned SHA-256 values before
+  anything is written or run, and the executable is re-hashed on every launch.
+  A failed check or download shows an error and starts nothing. No other
+  provider is substituted. With `auto-install = false` nothing is downloaded.
+- Updates: only by changing the pin in a new editor release. PHPantom's own
+  self-update is never invoked and PATH is not searched for the stock entry.
+- Workspace: only started when a folder is open. Project tools PHPantom can run
+  (PHPStan, PHPCS, PHPMD, Mago, formatters) execute project code, so the editor
+  sends `workspaceTrusted = false`; they stay off.
+- Disable: set `enabled = false` in `[servers.phpantom]` of
+  `language-servers.toml` and restart the workspace. PHP then goes to the next
+  enabled server (`php` = phpactor needs `phpactor-opt-in = true`,
+  `laravel-lsp`, `intelephense` or a custom entry). If none is enabled there is
+  no PHP language server and the editor says so; nothing is substituted.
+- Priority: `priority` (default 0) orders enabled servers for one language,
+  highest first; PHPantom is 100. To use another PHP provider, disable
+  PHPantom (or give that entry a higher priority).
+- Upgrading: an existing `language-servers.toml` without a `phpantom` entry is
+  not switched. PHPantom is added disabled when another PHP server is already
+  enabled, otherwise enabled.
+- Editor features wired today: completion, hover, go to definition and
+  diagnostics. PHPantom also offers references, rename, symbols, code actions,
+  semantic tokens and more, which need editor client work (not done yet).
+- Troubleshooting: failures appear as a "Language server" message; details in
+  the editor log (`phpantom` lines). Delete `language-servers/phpantom/` to
+  force a clean reinstall.
+
 ## Execution boundary
 
 Language servers are native third-party programs, not data packages. They may
