@@ -456,6 +456,12 @@ pub enum Job {
                 ) + Send,
         >,
     },
+    /// A managed PHPantom install (download + verify + write) finished off
+    /// the manager thread.
+    PhpantomInstalled {
+        name: String,
+        result: std::result::Result<(), String>,
+    },
     Shutdown,
 }
 /// Where `enable`/`disable` persist to and reload from. `None` (tests built
@@ -503,6 +509,8 @@ impl Manager {
             let mut missing: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             let mut no_workspace_notified: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut installing: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             let mut laravel_probe: Option<(Instant, bool, Option<PathBuf>)> = None;
             let mut documents: HashMap<PathBuf, crate::buffer::Buffer> =
@@ -668,6 +676,56 @@ impl Manager {
                         }));
                         continue;
                     }
+                    Job::PhpantomInstalled { name, result } => {
+                        installing.remove(&name);
+                        match result {
+                            Ok(()) => {
+                                failed.remove(&name);
+                                // Retry the start for every open document
+                                // this server serves.
+                                let languages = registry
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(|registry| {
+                                        registry.servers.get(&name).map(
+                                            |server| server.languages.clone(),
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                for open in documents.values().filter(|open| {
+                                    languages
+                                        .iter()
+                                        .any(|language| language == &open.language_id)
+                                }) {
+                                    let _ = resync.send(Job::Sync(open.clone()));
+                                }
+                            }
+                            Err(error) => {
+                                let failures = failed
+                                    .get(&name)
+                                    .map(|(_, count)| *count)
+                                    .unwrap_or(0)
+                                    + 1;
+                                failed.insert(
+                                    name.clone(),
+                                    (Instant::now(), failures),
+                                );
+                                last_errors.insert(name.clone(), error.clone());
+                                core.notification(CoreNotification::ShowMessage {
+                                    title: "Language server".into(),
+                                    message: lsp_types::ShowMessageParams {
+                                        typ: lsp_types::MessageType::ERROR,
+                                        message: start_failure_message(
+                                            &name,
+                                            &anyhow::anyhow!(error),
+                                            failures,
+                                        ),
+                                    },
+                                });
+                            }
+                        }
+                        continue;
+                    }
                     Job::Shutdown => {
                         for (_, client) in clients.drain() {
                             client.shutdown();
@@ -783,6 +841,38 @@ impl Manager {
                                 "{name} language server is not installed ({} not found on PATH)",
                                 server.command
                             );
+                        }
+                        if registry::is_phpantom_default(&server)
+                            && registry.phpantom_needs_install()
+                        {
+                            // Install off this thread: a slow download must
+                            // not block every other language server.
+                            if installing.insert(name.clone()) {
+                                core.notification(CoreNotification::ShowMessage {
+                                    title: "Language server".into(),
+                                    message: lsp_types::ShowMessageParams {
+                                        typ: lsp_types::MessageType::INFO,
+                                        message: format!(
+                                            "Installing {name}: one-time download, verified against a pinned SHA-256 before it runs"
+                                        ),
+                                    },
+                                });
+                                let reply = resync.clone();
+                                let install_name = name.clone();
+                                std::thread::spawn(move || {
+                                    let result =
+                                        registry::Registry::install_phpantom()
+                                            .map(|_| ())
+                                            .map_err(|error| error.to_string());
+                                    let _ = reply.send(Job::PhpantomInstalled {
+                                        name: install_name,
+                                        result,
+                                    });
+                                });
+                            }
+                            // Not a failure: the install completion re-syncs
+                            // open documents, which retries the start.
+                            anyhow::bail!("{name} is being installed");
                         }
                         core.notification(CoreNotification::ShowMessage {
                             title: "Language server".into(),

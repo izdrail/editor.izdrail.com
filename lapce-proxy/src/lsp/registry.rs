@@ -350,7 +350,7 @@ fn phpantom_binary() -> Option<PathBuf> {
 /// The stock registry entry (command `phpantom_lsp`, no args or packages).
 /// Only this shape is served from the managed, hash-verified binary; any other
 /// command, such as a user override, is launched exactly as configured.
-fn is_phpantom_default(server: &Server) -> bool {
+pub(crate) fn is_phpantom_default(server: &Server) -> bool {
     server.command == PHPANTOM_COMMAND
         && server.packages.is_empty()
         && server.args.is_empty()
@@ -620,13 +620,40 @@ impl Registry {
         command.args(&server.args);
         Ok(command)
     }
+    fn ensure_phpantom(&self) -> Result<PathBuf> {
+        Self::ensure_phpantom_inner(self.auto_install)
+    }
+    /// True when starting the managed PHPantom needs an install first and
+    /// this registry may do it. The manager runs the install off its own
+    /// thread, so a slow download never blocks language-server work.
+    pub fn phpantom_needs_install(&self) -> bool {
+        if !self.auto_install {
+            return false;
+        }
+        let Some(asset) = phpantom_asset() else {
+            return false;
+        };
+        match phpantom_binary() {
+            Some(binary) => {
+                !binary.is_file()
+                    || file_sha256(&binary).ok().as_deref() != Some(asset.binary)
+            }
+            None => false,
+        }
+    }
+    /// Download, verify and install the pinned PHPantom binary. Standalone,
+    /// so the manager can run it off its own thread; the existing-hash fast
+    /// path makes a completed install a no-op.
+    pub fn install_phpantom() -> Result<PathBuf> {
+        Self::ensure_phpantom_inner(true)
+    }
     /// Install the pinned PHPantom binary into the managed directory (once).
     /// Order is fixed: download, check the archive SHA-256, extract in memory,
     /// check the executable SHA-256, only then write and mark it executable.
     /// A binary already on disk is re-hashed on every launch, so a damaged or
     /// swapped file is replaced, never run. No other source is consulted and
     /// PHPantom's own self-update is never invoked.
-    fn ensure_phpantom(&self) -> Result<PathBuf> {
+    fn ensure_phpantom_inner(auto_install: bool) -> Result<PathBuf> {
         let binary = phpantom_binary().context("No data directory")?;
         let asset = phpantom_asset().context(
             "No managed PHPantom build for this platform; set `command` of the phpantom entry in language-servers.toml to your own phpantom_lsp executable",
@@ -637,7 +664,7 @@ impl Registry {
             return Ok(binary);
         }
         ensure!(
-            self.auto_install,
+            auto_install,
             "PHPantom is not installed and auto-install is disabled"
         );
         let dir = binary.parent().context("Invalid PHPantom directory")?;
