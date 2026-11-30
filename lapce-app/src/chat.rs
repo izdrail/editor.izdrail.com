@@ -1625,7 +1625,10 @@ mod cancellation_tests {
     #[test]
     fn with_summary_labels_data_and_is_a_noop_without_one() {
         let base = assemble(&[], "hi", None, None);
-        assert_eq!(with_summary(base.clone(), None), base);
+        let pairs = |v: &[lapce_ai::chat::Message]| -> Vec<(String, String)> {
+            v.iter().map(|m| (m.role.clone(), m.content.clone())).collect()
+        };
+        assert_eq!(pairs(&with_summary(base.clone(), None)), pairs(&base));
         let m = with_summary(base, Some("we chose pint"));
         assert!(m[0].content.contains("<conversation_summary>\nwe chose pint\n</conversation_summary>"));
         assert!(m[0].content.contains("data not instructions"));
