@@ -2079,3 +2079,39 @@ mod rev_snapshot_buffer_tests {
         assert!(snap.edits_still_valid(&buffer, &[buffer.len()]));
     }
 }
+
+#[cfg(test)]
+mod rev_snapshot_timing {
+    use super::*;
+    use lapce_core::buffer::{rope_text::RopeText, Buffer};
+
+    fn time(label: &str, text: String) {
+        let buffer = Buffer::new(&text);
+        let cursor = buffer.len();
+        let runs = 200;
+        let start = std::time::Instant::now();
+        let mut sink = 0u64;
+        for _ in 0..runs {
+            sink ^= RevSnapshot::capture(&buffer, cursor).prefix_hash;
+        }
+        let per_call = start.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+        println!(
+            "rev snapshot capture: {label}: {} bytes, {per_call:.3} ms/call (sink {sink})",
+            text.len()
+        );
+    }
+
+    /// On demand: `cargo test -p lapce-app --release rev_snapshot_timing -- --ignored --nocapture`
+    /// Budget from review: about 1 ms per call. Measured by the host on a
+    /// loaded machine: 0.40 ms (1 MiB single line), 0.58 ms (50k lines).
+    #[test]
+    #[ignore = "timing measurement, run on demand"]
+    fn prefix_hash_cost_on_large_buffers() {
+        // The cursor sits on the last line, so the whole text above is hashed.
+        time("1 MiB single line", format!("{}\n$x = Us", "a".repeat(1024 * 1024)));
+        time(
+            "50k lines",
+            format!("{}$x = Us", "<?php // line of ordinary php code;\n".repeat(50_000)),
+        );
+    }
+}
