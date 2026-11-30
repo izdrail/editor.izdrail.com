@@ -186,6 +186,14 @@ pub fn with_summary(mut messages: Vec<Message>, summary: Option<&str>) -> Vec<Me
     messages
 }
 
+/// True when the message contains an `@rules` mention (a whole word,
+/// trailing punctuation allowed): attach the project rules file.
+pub fn mentions_rules(input: &str) -> bool {
+    input.split_whitespace().any(|token| {
+        token.trim_end_matches([',', '.', ';', ':', '!', '?', ')', ']']) == "@rules"
+    })
+}
+
 pub fn assemble(
     history: &[Message],
     prompt: &str,
@@ -342,6 +350,9 @@ pub enum SlashCommand {
     GrillMe(String),
     /// Summarize the conversation into a checkpoint; optional focus text.
     Compact(String),
+    /// Branch the conversation: keep the original in saved history and
+    /// continue in a copy. Takes no text.
+    Fork,
     /// Local report of the Chat lane context; takes no text.
     Context,
 }
@@ -357,6 +368,13 @@ pub fn parse_slash(input: &str) -> Option<Result<SlashCommand, String>> {
     if command == "/compact" {
         return Some(Ok(SlashCommand::Compact(rest.to_string())));
     }
+    if command == "/fork" {
+        return Some(if rest.is_empty() {
+            Ok(SlashCommand::Fork)
+        } else {
+            Err("/fork takes no text. It copies this conversation into a new one in the same project.".to_string())
+        });
+    }
     if command == "/context" {
         return Some(if rest.is_empty() {
             Ok(SlashCommand::Context)
@@ -366,7 +384,7 @@ pub fn parse_slash(input: &str) -> Option<Result<SlashCommand, String>> {
     }
     if !matches!(command, "/plan" | "/ask" | "/btw" | "/learn" | "/grill-me") {
         return Some(Err(format!(
-            "Unknown command {command}. Supported: /plan, /ask, /btw, /learn, /grill-me, /compact, /context."
+            "Unknown command {command}. Supported: /plan, /ask, /btw, /learn, /grill-me, /compact, /fork, /context."
         )));
     }
     if rest.is_empty() {
@@ -1618,6 +1636,23 @@ mod cancellation_tests {
     fn context_report_lists_the_summary() {
         let r = context_report(&[], None, Some("we chose pint"), None);
         assert!(r.contains("Compact summary: ~4 tokens (13 bytes)"), "{r}");
+    }
+
+    #[test]
+    fn slash_fork_takes_no_text() {
+        assert_eq!(parse_slash("/fork"), Some(Ok(SlashCommand::Fork)));
+        assert!(matches!(parse_slash("/fork other-project"), Some(Err(_))));
+        assert!(matches!(parse_slash("/forked"), Some(Err(_))));
+    }
+
+    #[test]
+    fn rules_mention_is_a_whole_word() {
+        assert!(mentions_rules("follow @rules please"));
+        assert!(mentions_rules("@rules"));
+        assert!(mentions_rules("check (@rules)."));
+        assert!(!mentions_rules("email me@rules.com"));
+        assert!(!mentions_rules("@rulesets"));
+        assert!(!mentions_rules("rules"));
     }
 
     #[test]

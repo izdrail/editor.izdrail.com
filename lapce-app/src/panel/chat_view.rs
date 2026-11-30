@@ -455,6 +455,10 @@ fn send(tab: &WindowTabData) {
             );
             return;
         }
+        Some(Ok(chat::SlashCommand::Fork)) => {
+            fork_command(tab);
+            return;
+        }
         Some(Ok(chat::SlashCommand::Context)) => {
             context_command(tab);
             return;
@@ -496,6 +500,23 @@ fn send(tab: &WindowTabData) {
             (wire, note, failed)
         })
         .unwrap_or_else(|| (prompt.clone(), String::new(), Vec::new()));
+    // `@rules` attaches the project AGENTS.md as labelled guidance data.
+    let (mut wire, mut mention_note, mut mention_failed) =
+        (wire, mention_note, mention_failed);
+    if chat::mentions_rules(&prompt) {
+        match tab
+            .workspace
+            .path
+            .as_ref()
+            .and_then(|root| crate::project_rules::load(root))
+        {
+            Some(rules) => {
+                wire.push_str(&crate::project_rules::block(&rules));
+                mention_note.push_str(" | attached @rules (AGENTS.md)");
+            }
+            None => mention_failed.push("rules (no readable AGENTS.md in the project root)".into()),
+        }
+    }
     let summary_now = data.summary.get_untracked();
     let messages = if compact_request {
         chat::compact_messages(
@@ -1923,6 +1944,55 @@ fn learn_note(tab: &WindowTabData, note: &str) {
     data.input.set(String::new());
     data.error.set(String::new());
     data.persist(save);
+}
+
+/// `/fork`: keep this conversation in saved history and continue in a
+/// copy with its own session id. Needs history saving, otherwise the
+/// original would simply be lost. Never touches the model or any file
+/// outside the chat history directory.
+fn fork_command(tab: &WindowTabData) {
+    let data = tab.chat.clone();
+    if data.busy.get_untracked() {
+        data.error.set("Wait for the current reply to finish, or stop it, before /fork.".into());
+        return;
+    }
+    if data.turns.get_untracked().is_empty() {
+        data.error.set("Nothing to fork yet.".into());
+        return;
+    }
+    let save = tab.common.config.get_untracked().ai_chat.save_history;
+    if !save {
+        data.error.set("Turn on Save history in Settings > AI Chat to use /fork: the original is kept in saved history.".into());
+        return;
+    }
+    // Save the original under its own id, then continue in a copy.
+    data.error.set(String::new());
+    data.persist(true);
+    if !data.error.get_untracked().is_empty() {
+        return;
+    }
+    data.session.set(Session::new());
+    data.resume_id.set(None);
+    data.turns.update(|turns| {
+        turns.push(Turn {
+            role: "You",
+            text: tab.scope.create_rw_signal("/fork".to_string()),
+            steps: tab.scope.create_rw_signal(Vec::new()),
+            context: "local, not sent to the model".into(),
+        });
+        turns.push(Turn {
+            role: "Assistant",
+            text: tab.scope.create_rw_signal(
+                "Forked. The conversation above is saved in your chat history as it was; you are now continuing in a copy. The compact summary, if any, carries over."
+                    .to_string(),
+            ),
+            context: String::new(),
+            steps: tab.scope.create_rw_signal(Vec::new()),
+        });
+    });
+    data.input.set(String::new());
+    data.error.set(String::new());
+    data.persist(true);
 }
 
 /// `/context`: show what the Chat lane would send, locally. No model
