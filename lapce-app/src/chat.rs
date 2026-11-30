@@ -190,7 +190,10 @@ pub fn with_summary(mut messages: Vec<Message>, summary: Option<&str>) -> Vec<Me
 /// trailing punctuation allowed): attach the project rules file.
 pub fn mentions_rules(input: &str) -> bool {
     input.split_whitespace().any(|token| {
-        token.trim_end_matches([',', '.', ';', ':', '!', '?', ')', ']']) == "@rules"
+        token
+            .trim_start_matches(['(', '[', '"', '\''])
+            .trim_end_matches([',', '.', ';', ':', '!', '?', ')', ']', '"', '\''])
+            == "@rules"
     })
 }
 
@@ -1670,6 +1673,8 @@ mod cancellation_tests {
         assert!(!mentions_rules("email me@rules.com"));
         assert!(!mentions_rules("@rulesets"));
         assert!(!mentions_rules("rules"));
+        assert!(mentions_rules("(\"@rules\")"));
+        assert!(!mentions_rules("(me@rules.com)"));
     }
 
     #[test]
