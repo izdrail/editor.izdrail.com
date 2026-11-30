@@ -69,6 +69,8 @@ pub struct ChatData {
     completed_seconds: RwSignal<Option<u64>>,
     pub error: RwSignal<String>,
     pub history: RwSignal<Vec<Message>>,
+    /// `/compact` checkpoint of earlier turns. In memory only; cleared by New Chat.
+    pub summary: RwSignal<Option<String>>,
     pub session: RwSignal<Session>,
     pub state: RwSignal<RunState>,
     pub mode: RwSignal<Option<crate::agent_loop::Mode>>,
@@ -183,6 +185,7 @@ impl ChatData {
             run_started: cx.create_rw_signal(None),
             completed_seconds: cx.create_rw_signal(None),
             error: cx.create_rw_signal(error),
+            summary: cx.create_rw_signal(None),
             history: cx.create_rw_signal({
                 // Restarted runs cannot promote partial assistant output into history.
                 let count =
@@ -417,7 +420,20 @@ fn send(tab: &WindowTabData) {
         return;
     }
     // Slash commands override the mode buttons: they are explicit.
+    let mut compact_request = false;
     let (prompt, record) = match chat::parse_slash(&prompt) {
+        Some(Ok(chat::SlashCommand::Compact(focus))) => {
+            if data.acp.get_untracked() || data.mode.get_untracked().is_some() {
+                data.error.set("/compact works in Chat mode. Switch the mode picker to Chat first.".into());
+                return;
+            }
+            if data.history.get_untracked().is_empty() {
+                data.error.set("Nothing to compact yet.".into());
+                return;
+            }
+            compact_request = true;
+            (format!("/compact {focus}").trim_end().to_string(), false)
+        }
         Some(Ok(chat::SlashCommand::Plan(text))) => {
             send_agent(tab, crate::agent_loop::Mode::Plan, &text);
             return;
@@ -480,12 +496,23 @@ fn send(tab: &WindowTabData) {
             (wire, note, failed)
         })
         .unwrap_or_else(|| (prompt.clone(), String::new(), Vec::new()));
-    let messages = chat::assemble(
-        &data.history.get_untracked(),
-        &wire,
-        ctx.as_ref(),
-        knowledge.as_deref(),
-    );
+    let summary_now = data.summary.get_untracked();
+    let messages = if compact_request {
+        chat::compact_messages(
+            &data.history.get_untracked(),
+            prompt.trim_start_matches("/compact").trim(),
+        )
+    } else {
+        chat::with_summary(
+            chat::assemble(
+                &data.history.get_untracked(),
+                &wire,
+                ctx.as_ref(),
+                knowledge.as_deref(),
+            ),
+            summary_now.as_deref(),
+        )
+    };
     let run = data.gate.begin();
     let cancelled = Arc::new(AtomicBool::new(false));
     data.cancellation.set(cancelled.clone());
@@ -552,6 +579,16 @@ fn send(tab: &WindowTabData) {
                 Update::StagedWrites(_) => {}
                 Update::Permission { .. } => {}
                 Update::Done(text) => {
+                    if compact_request {
+                        // The reply is the checkpoint: keep it, and drop the
+                        // turns it replaces. An empty reply changes nothing.
+                        if let Some(kept) = chat::cap_summary(&text) {
+                            done_data.history.set(Vec::new());
+                            done_data.summary.set(Some(kept));
+                        } else {
+                            done_data.error.set("The model returned no summary. The conversation was not changed.".into());
+                        }
+                    }
                     reply.set(text);
                     if record {
                         let mut history = request_messages[1..].to_vec();
@@ -1904,6 +1941,7 @@ fn context_command(tab: &WindowTabData) {
     let report = chat::context_report(
         &data.history.get_untracked(),
         knowledge.as_deref(),
+        data.summary.get_untracked().as_deref(),
         ctx.as_ref(),
     );
     let save = tab.common.config.get_untracked().ai_chat.save_history;
@@ -4621,6 +4659,7 @@ pub fn chat_panel(tab: Rc<WindowTabData>) -> impl View {
                             mention_popup.set(None);
                             clear.turns.set(Vec::new());
                             clear.history.set(Vec::new());
+                            clear.summary.set(None);
                             clear.input.set(String::new());
                             clear.error.set(String::new());
                             clear.review.clear_empty_conversation_feedback();

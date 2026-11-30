@@ -93,7 +93,8 @@ Antigravity's catalog (verified against antigravity.google/docs/slash-commands
   added to the conversation history and not persisted. The turn is
   labeled "Side question" in the panel.
 - `/grill-me <task>` - run the task in Ask mode (read-only) as an interview: one question at a time, each with a recommended answer, until there is enough to start, then a short decision list. It never edits anything. Parity: Antigravity `/grill-me`; combine with a later `/plan` to turn the answers into a plan.
-- `/context` - local report of what the next Chat message sends: system prompt, conversation (messages sent of total, older ones not sent), project knowledge and the open editor context, as rough token estimates (about 4 bytes per token). No model call, nothing added to the history, no percentage of a model limit (the model's window is not known here). `/compact` is not available yet.
+- `/compact [focus]` - Chat mode only. One model call to the same endpoint summarizes the conversation (newest 24 KiB, quoted as data) into a checkpoint of at most 300 words, capped at 4 KiB. The checkpoint replaces the conversation: later messages send it as a labelled `<conversation_summary>` data block with the system prompt. It is kept in memory only (not saved with the history) and New Chat clears it. An empty reply changes nothing. Manual only; there is no automatic compaction. Not available in Ask/Plan/Act or ACP mode.
+- `/context` - local report of what the next Chat message sends: system prompt, conversation (messages sent of total, older ones not sent), project knowledge and the open editor context, as rough token estimates (about 4 bytes per token). No model call, nothing added to the history, no percentage of a model limit (the model's window is not known here). 
 - `/learn <note>` - append a project knowledge note to
   `.lapce/knowledge.md` (item 159). Later chat sends in this project
   fold the newest notes (tail, capped at 4 KiB) into the prompt as
