@@ -110,7 +110,7 @@ try:
                     saw_pending_refusal = True
                     note('PENDING_REFUSAL seen')
                 path = gui.shot('after-refusal')
-            gui.click_word(path, 'Apply')
+            gui.click_phrase(path, 'apply all hunks')
             time.sleep(2)
             gui.shot('applied-unsaved')
             if not saw_unsaved_refusal:

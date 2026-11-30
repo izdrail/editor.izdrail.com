@@ -176,6 +176,25 @@ class Gui:
         w = found[index]
         self.run('mousemove', str(int(w['left']) + int(w['width']) // 2), str(int(w['top']) + int(w['height']) // 2), 'click', '1')
 
+    def click_phrase(self, path, phrase, region='panel'):
+        """Click the first word of an exact word sequence. click_word('Apply') hit the
+        prose "Apply it," in the goal card, not the Apply all hunks button."""
+        from PIL import Image
+        want = [t.strip('.,:;') for t in phrase.lower().split()]
+        g = self.geometry()
+        x, w = int(g['X']), int(g['WIDTH'])
+        image = Image.open(path)
+        box = (max(0, x + w - 380), 50, image.width, image.height) if region == 'panel' else region
+        for psm in (6, 11):
+            rows = self._tsv(image, box, psm)
+            toks = [r['text'].lower().strip('.,:;') for r in rows]
+            for i in range(len(toks) - len(want) + 1):
+                if toks[i:i + len(want)] == want:
+                    r = rows[i]
+                    self.run('mousemove', str(int(r['left']) + int(r['width']) // 2), str(int(r['top']) + int(r['height']) // 2), 'click', '1')
+                    return
+        raise RuntimeError(f'Missing click target: {phrase}')
+
     def click_window(self, from_right, from_bottom):
         """Click a point measured from the window's bottom-right corner (fixed 1443x900 layout)."""
         g = self.geometry()
