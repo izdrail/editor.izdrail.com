@@ -538,6 +538,7 @@ fn send(tab: &WindowTabData) {
                 // Staged writes are drained for owner review at turn
                 // end by the other Update consumer.
                 Update::StagedWrites(_) => {}
+                Update::Permission { .. } => {}
                 Update::Done(text) => {
                     reply.set(text);
                     if record {
@@ -2037,7 +2038,15 @@ fn send_acp(tab: &WindowTabData, prompt: &str) {
                 Update::StagedWrites(writes) => {
                     *staged_writes_effect.borrow_mut() = writes;
                 }
+                Update::Permission { command, respond } => {
+                    done.pending_command.set(Some(PendingCommand {
+                        id: "acp-permission".into(),
+                        command,
+                        respond,
+                    }));
+                }
                 Update::Done(text) => {
+                    done.pending_command.set(None);
                     reply.set(text);
                     done.end_active_run();
                     done.state.set(RunState::Done);
@@ -2069,6 +2078,7 @@ fn send_acp(tab: &WindowTabData, prompt: &str) {
                     done.persist(save);
                 }
                 Update::Error(error) => {
+                    done.pending_command.set(None);
                     done.error.set(error);
                     done.end_active_run();
                     done.state.set(RunState::Error);
@@ -2155,6 +2165,7 @@ fn render_acp_event(event: &crate::agent_acp_session::TurnEvent) -> String {
             format!("Agent read {path}{}.", if *ok { "" } else { " (refused)" })
         }
         E::Notice { text } => text.clone(),
+        E::PermissionRequest { .. } => String::new(),
         E::Error { message } => format!("Agent error: {message}"),
         E::TurnDone { .. } | E::Closed => String::new(),
     }
@@ -2256,6 +2267,27 @@ fn drive_acp_turn(
                 TurnEvent::TurnDone { .. } => finished = true,
                 TurnEvent::Error { message } => return Err(message),
                 TurnEvent::Closed => return Err("Agent closed the session".into()),
+                TurnEvent::PermissionRequest { title } => {
+                    // One-shot Allow/Deny card. Cancel, timeout or a dropped
+                    // card answers cancelled; nothing is auto-approved.
+                    let (respond_tx, respond_rx) = std::sync::mpsc::channel();
+                    let _ = tx.send(Update::Permission {
+                        command: format!("ACP agent requests: {title}"),
+                        respond: respond_tx,
+                    });
+                    let decision = crate::agent_exec::await_approval(
+                        &respond_rx,
+                        cancelled,
+                        std::time::Duration::from_secs(1800),
+                    );
+                    let reply = match decision {
+                        Ok(allow) => session.answer_permission(allow),
+                        Err(_) => session.abort_permission(),
+                    };
+                    if let Some(value) = reply {
+                        process.send(&value).map_err(|e| e.message)?;
+                    }
+                }
                 other => {
                     let line = render_acp_event(&other);
                     if !line.is_empty() {

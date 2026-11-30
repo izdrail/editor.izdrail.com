@@ -49,6 +49,10 @@ pub enum TurnEvent {
     FsRead { path: String, ok: bool },
     /// Something tolerable and unhandled (unknown update kind, etc).
     Notice { text: String },
+    /// The agent asks the owner to approve one operation. The caller MUST
+    /// show it and then call `answer_permission` (or `abort_permission`).
+    /// Nothing is approved until the owner clicks Allow once.
+    PermissionRequest { title: String },
     Error { message: String },
     TurnDone { stop_reason: String },
     Closed,
@@ -72,6 +76,42 @@ pub struct AcpSession {
     /// The agent's loadSession capability, from its hello.
     can_load: bool,
     auth_methods: Vec<String>,
+    /// The one in-flight permission request, if any.
+    pending_permission: Option<PendingPermission>,
+}
+
+/// A held `session/request_permission`: the JSON-RPC id to answer and the
+/// only option ids the owner's choice may select. Persistent
+/// (`*_always`) options are never offered or selected.
+#[derive(Clone, Debug, PartialEq)]
+struct PendingPermission {
+    id: Value,
+    allow_once: Option<String>,
+    reject_once: Option<String>,
+}
+
+fn permission_title(params: &Value) -> String {
+    let raw = params
+        .pointer("/toolCall/title")
+        .and_then(Value::as_str)
+        .unwrap_or("an operation");
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(200)
+        .collect();
+    let clean = clean.trim();
+    if clean.is_empty() { "an operation".into() } else { clean.to_string() }
+}
+
+fn option_with_kind(params: &Value, kind: &str) -> Option<String> {
+    params
+        .get("options")?
+        .as_array()?
+        .iter()
+        .find(|o| o.get("kind").and_then(Value::as_str) == Some(kind))
+        .and_then(|o| o.get("optionId").and_then(Value::as_str))
+        .map(str::to_string)
 }
 
 fn err(code: i64, message: impl Into<String>) -> AcpError {
@@ -123,6 +163,7 @@ impl AcpSession {
             resume_id: resume,
             can_load: false,
             auth_methods: Vec::new(),
+            pending_permission: None,
         };
         (session, hello)
     }
@@ -175,6 +216,31 @@ impl AcpSession {
         } else {
             None
         }
+    }
+
+    /// True while a permission request waits for the owner.
+    pub fn has_pending_permission(&self) -> bool {
+        self.pending_permission.is_some()
+    }
+
+    /// Answer the held permission request with the owner's explicit choice.
+    /// Allow selects only the offered allow-once option; Deny selects the
+    /// offered reject-once option, or cancels when there is none. None when
+    /// nothing is pending, so a double answer sends nothing.
+    pub fn answer_permission(&mut self, allow: bool) -> Option<Value> {
+        let pending = self.pending_permission.take()?;
+        let chosen = if allow { pending.allow_once } else { pending.reject_once };
+        let outcome = match chosen {
+            Some(option_id) => json!({"outcome":"selected","optionId":option_id}),
+            None => json!({"outcome":"cancelled"}),
+        };
+        Some(result_response(pending.id, json!({ "outcome": outcome })))
+    }
+
+    /// Timeout, cancel or a dropped card: answer cancelled, never allow.
+    pub fn abort_permission(&mut self) -> Option<Value> {
+        let pending = self.pending_permission.take()?;
+        Some(result_response(pending.id, json!({"outcome":{"outcome":"cancelled"}})))
     }
 
     /// Feed one decoded inbound message. Returns UI events plus outbound
@@ -272,11 +338,25 @@ impl AcpSession {
                         out.push(error_response(id, -32602, "permission request is not for the active turn"));
                         return (events, out);
                     }
-                    // No native approval card yet. Cancel the turn and answer
-                    // with the ACP cancellation outcome, never select Allow.
-                    if let Some(cancel) = self.cancel() { out.push(cancel); }
-                    out.push(result_response(id.clone(), json!({"outcome":{"outcome":"cancelled"}})));
-                    events.push(TurnEvent::Notice { text: "Permission request cancelled: native ACP approval is not available. No operation was approved.".into() });
+                    let allow_once = option_with_kind(params, "allow_once");
+                    let reject_once = option_with_kind(params, "reject_once");
+                    if self.pending_permission.is_some() {
+                        // One card at a time: never approve, answer cancelled.
+                        out.push(result_response(id.clone(), json!({"outcome":{"outcome":"cancelled"}})));
+                        events.push(TurnEvent::Notice { text: "A second permission request was cancelled while one is pending. No operation was approved.".into() });
+                        return (events, out);
+                    }
+                    if allow_once.is_none() {
+                        // Nothing the owner could approve for one operation
+                        // (for example only *_always options): cancel the turn
+                        // as before and never select an option.
+                        if let Some(cancel) = self.cancel() { out.push(cancel); }
+                        out.push(result_response(id.clone(), json!({"outcome":{"outcome":"cancelled"}})));
+                        events.push(TurnEvent::Notice { text: "Permission request cancelled: the agent offered only persistent grants, which are not supported. No operation was approved.".into() });
+                        return (events, out);
+                    }
+                    events.push(TurnEvent::PermissionRequest { title: permission_title(params) });
+                    self.pending_permission = Some(PendingPermission { id: id.clone(), allow_once, reject_once });
                 }
                 other => {
                     out.push(error_response(
@@ -959,5 +1039,138 @@ mod antigravity_permission_tests {
         assert_eq!(out[1]["id"], "permission-1");
         assert_eq!(out[1]["result"]["outcome"]["outcome"], "cancelled");
         assert!(out[1]["result"]["outcome"].get("optionId").is_none());
+    }
+}
+
+#[cfg(test)]
+mod permission_approval_tests {
+    use super::*;
+
+    fn prompting() -> AcpSession {
+        let (mut session, _) = AcpSession::start(std::env::temp_dir(), "gravity", "0.1");
+        session.phase = Phase::Prompting;
+        session.session_id = Some("s1".into());
+        session
+    }
+
+    fn ask(session: &mut AcpSession, options: Value) -> (Vec<TurnEvent>, Vec<Value>) {
+        session.handle(&AcpMessage::Request {
+            id: json!("p1"),
+            method: "session/request_permission".into(),
+            params: json!({"sessionId":"s1","options":options,"toolCall":{"toolCallId":"t","title":"run ls"}}),
+        })
+    }
+
+    fn both() -> Value {
+        json!([
+            {"optionId":"a_always","kind":"allow_always"},
+            {"optionId":"a_once","kind":"allow_once"},
+            {"optionId":"r_once","kind":"reject_once"},
+            {"optionId":"r_always","kind":"reject_always"}
+        ])
+    }
+
+    #[test]
+    fn request_is_held_not_answered() {
+        let mut s = prompting();
+        let (events, out) = ask(&mut s, both());
+        assert!(out.is_empty());
+        assert_eq!(events, vec![TurnEvent::PermissionRequest { title: "run ls".into() }]);
+        assert!(s.has_pending_permission());
+    }
+
+    #[test]
+    fn allow_selects_only_the_allow_once_option() {
+        let mut s = prompting();
+        ask(&mut s, both());
+        let v = s.answer_permission(true).unwrap();
+        assert_eq!(v["id"], "p1");
+        assert_eq!(v["result"]["outcome"]["outcome"], "selected");
+        assert_eq!(v["result"]["outcome"]["optionId"], "a_once");
+        assert!(!s.has_pending_permission());
+    }
+
+    #[test]
+    fn deny_selects_reject_once_never_a_persistent_option() {
+        let mut s = prompting();
+        ask(&mut s, both());
+        let v = s.answer_permission(false).unwrap();
+        assert_eq!(v["result"]["outcome"]["optionId"], "r_once");
+    }
+
+    #[test]
+    fn deny_without_reject_option_cancels() {
+        let mut s = prompting();
+        ask(&mut s, json!([{"optionId":"a_once","kind":"allow_once"}]));
+        let v = s.answer_permission(false).unwrap();
+        assert_eq!(v["result"]["outcome"]["outcome"], "cancelled");
+        assert!(v["result"]["outcome"].get("optionId").is_none());
+    }
+
+    #[test]
+    fn only_persistent_options_cancel_the_turn_without_a_card() {
+        let mut s = prompting();
+        let (events, out) = ask(&mut s, json!([
+            {"optionId":"a_always","kind":"allow_always"},
+            {"optionId":"r_always","kind":"reject_always"}
+        ]));
+        assert!(matches!(events.as_slice(), [TurnEvent::Notice { .. }]));
+        assert_eq!(out[0]["method"], "session/cancel");
+        assert_eq!(out[1]["result"]["outcome"]["outcome"], "cancelled");
+        assert!(!s.has_pending_permission());
+    }
+
+    #[test]
+    fn double_answer_sends_nothing() {
+        let mut s = prompting();
+        ask(&mut s, both());
+        assert!(s.answer_permission(true).is_some());
+        assert!(s.answer_permission(true).is_none());
+        assert!(s.abort_permission().is_none());
+    }
+
+    #[test]
+    fn abort_answers_cancelled() {
+        let mut s = prompting();
+        ask(&mut s, both());
+        let v = s.abort_permission().unwrap();
+        assert_eq!(v["result"]["outcome"]["outcome"], "cancelled");
+        assert!(v["result"]["outcome"].get("optionId").is_none());
+    }
+
+    #[test]
+    fn second_request_while_pending_is_cancelled() {
+        let mut s = prompting();
+        ask(&mut s, both());
+        let (_, out) = s.handle(&AcpMessage::Request {
+            id: json!("p2"),
+            method: "session/request_permission".into(),
+            params: json!({"sessionId":"s1","options":both()}),
+        });
+        assert_eq!(out[0]["id"], "p2");
+        assert_eq!(out[0]["result"]["outcome"]["outcome"], "cancelled");
+        // the first request is still waiting
+        assert_eq!(s.answer_permission(true).unwrap()["id"], "p1");
+    }
+
+    #[test]
+    fn wrong_session_is_rejected_and_nothing_is_held() {
+        let mut s = prompting();
+        let (_, out) = s.handle(&AcpMessage::Request {
+            id: json!("px"),
+            method: "session/request_permission".into(),
+            params: json!({"sessionId":"other","options":both()}),
+        });
+        assert!(out[0].get("error").is_some());
+        assert!(!s.has_pending_permission());
+    }
+
+    #[test]
+    fn title_is_sanitised_and_bounded() {
+        let params = json!({"toolCall":{"title": format!("a\u{1b}[31m{}", "x".repeat(500))}});
+        let t = permission_title(&params);
+        assert!(t.chars().count() <= 200);
+        assert!(!t.chars().any(|c| c.is_control()));
+        assert_eq!(permission_title(&json!({})), "an operation");
     }
 }

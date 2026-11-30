@@ -648,6 +648,12 @@ pub enum Update {
     /// ACP writes staged during the turn, awaiting owner review:
     /// (workspace-relative path, full new content).
     StagedWrites(Vec<(String, String)>),
+    /// An ACP agent asks the owner to allow one operation. The reply
+    /// channel carries Allow once (true) or Deny (false).
+    Permission {
+        command: String,
+        respond: std::sync::mpsc::Sender<bool>,
+    },
     Done(String),
     Error(String),
 }

@@ -30,9 +30,13 @@ own permissions and your account's quota or billing rules.
 - Authentication methods advertised during initialize are not assumed to mean
   a login is needed. Gravity first attempts a session and reports sign-in only
   when the agent returns Authentication required.
-- ACP permission approval is not yet exposed in the native UI. A permission
-  request cancels the turn and receives the protocol's cancelled result. It is
-  never auto-approved. Terminal capability is not advertised.
+- ACP permission requests show the same one-shot Allow once / Deny card as
+  Act commands. Allow selects only the agent's allow-once option, Deny
+  selects its reject-once option (or cancels). Cancel, a 30 minute timeout
+  or a dismissed card answer cancelled. Persistent "always" options are
+  never offered or selected: if an agent offers only those, the turn is
+  cancelled with a notice. Nothing is auto-approved. Terminal capability is
+  not advertised.
 - Per-session Antigravity model/thinking-level selection, elicitation forms,
   steering and additional workspace roots are not yet supported. Configure
   supported model defaults in Antigravity CLI. Do not mistake the self-hosted
