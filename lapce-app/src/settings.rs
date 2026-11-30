@@ -388,18 +388,26 @@ fn ai_settings_section(kind: &str) -> &str {
     }
 }
 
-/// One searchable row per settings item. A section header matches on its
-/// name AND its keywords, so "php" finds the Languages section; a plain
-/// setting keeps its own filter text only.
+/// Headers whose row renders the section's whole panel, mirroring
+/// settings_item_view. A search match on one of these reveals the header
+/// even with no child rows; any other matching-but-empty section heading
+/// stays hidden.
+fn header_renders_panel(kind: &str) -> bool {
+    kind == "Languages" || kind == "AI" || kind.eq_ignore_ascii_case("debug")
+}
+
+/// One searchable row per settings item: (is_header, text, reveals_alone).
+/// A section header matches on its name AND its keywords, so "php" finds
+/// the Languages section; a plain setting keeps its own filter text only.
 fn settings_search_row(
     header: bool,
     kind: &str,
     filter_text: &str,
-) -> (bool, String) {
+) -> (bool, String, bool) {
     if header {
-        (true, format!("{kind} {filter_text}"))
+        (true, format!("{kind} {filter_text}"), header_renders_panel(kind))
     } else {
-        (false, filter_text.to_string())
+        (false, filter_text.to_string(), false)
     }
 }
 
@@ -431,18 +439,25 @@ fn current_section(
 
 /// Keep headers only when their section contains a matching row. Matching a
 /// section title reveals that section, not unrelated empty headings.
-fn settings_search_indices(rows: &[(bool, String)], pattern: &str) -> Vec<usize> {
+fn settings_search_indices(rows: &[(bool, String, bool)], pattern: &str) -> Vec<usize> {
     let pattern = pattern.trim().to_lowercase();
     if pattern.is_empty() { return (0..rows.len()).collect(); }
     let mut result = Vec::new();
     let mut header = None;
     let mut section_matches = false;
     let mut emitted_header = false;
-    for (index, (is_header, text)) in rows.iter().enumerate() {
+    for (index, (is_header, text, reveals_alone)) in rows.iter().enumerate() {
         if *is_header {
             header = Some(index);
             section_matches = text.to_lowercase().contains(&pattern);
             emitted_header = false;
+            // A header whose row renders the section's panel is itself the
+            // content; emit it on match instead of waiting for child rows
+            // that may not exist (Languages is header-only).
+            if section_matches && *reveals_alone {
+                result.push(index);
+                emitted_header = true;
+            }
         } else if section_matches || text.to_lowercase().contains(&pattern) {
             if !emitted_header {
                 if let Some(header) = header { result.push(header); }
@@ -457,7 +472,7 @@ fn settings_search_indices(rows: &[(bool, String)], pattern: &str) -> Vec<usize>
 #[cfg(test)]
 mod settings_search_tests {
     use super::{settings_search_indices, settings_search_row};
-    fn rows() -> Vec<(bool,String)> { [(true,"Editor"),(false,"pairing bracket"),(false,"font size"),(true,"AI"),(false,"model endpoint"),(true,"Empty plugin")].into_iter().map(|(h,t)|(h,t.into())).collect() }
+    fn rows() -> Vec<(bool,String,bool)> { [(true,"Editor"),(false,"pairing bracket"),(false,"font size"),(true,"AI"),(false,"model endpoint"),(true,"Empty plugin")].into_iter().map(|(h,t)|(h,t.into(),false)).collect() }
     #[test] fn unmatched_search_has_no_orphan_headers() { assert!(settings_search_indices(&rows(),"unknown setting").is_empty()); }
     #[test] fn matching_rows_keep_only_their_own_header() { assert_eq!(settings_search_indices(&rows(),"FONT"),vec![0,2]); assert_eq!(settings_search_indices(&rows(),"endpoint"),vec![3,4]); }
     #[test] fn section_search_reveals_its_settings() { assert_eq!(settings_search_indices(&rows()," editor "),vec![0,1,2]); assert!(settings_search_indices(&rows(),"Empty plugin").is_empty()); }
@@ -472,6 +487,21 @@ mod settings_search_tests {
         assert_eq!(settings_search_indices(&rows, "php"), vec![0, 1]);
         assert_eq!(settings_search_indices(&rows, "languages"), vec![0, 1]);
         assert!(settings_search_indices(&rows, "terminal").is_empty());
+    }
+    #[test] fn matching_panel_header_is_revealed_without_children() {
+        // Languages is header-only: a keyword match must emit the header
+        // itself, or the PHPantom panel can never be found by search.
+        let rows = vec![
+            settings_search_row(true, "Languages", "languages php phpantom language server"),
+        ];
+        assert_eq!(settings_search_indices(&rows, "phpantom"), vec![0]);
+        assert_eq!(settings_search_indices(&rows, "php"), vec![0]);
+    }
+    #[test] fn empty_section_without_a_panel_stays_hidden() {
+        // The suppression the "Empty plugin" case encodes is unchanged for
+        // headers that render no panel.
+        let rows = vec![(true, "Empty plugin".to_string(), false)];
+        assert!(settings_search_indices(&rows, "empty").is_empty());
     }
 }
 
