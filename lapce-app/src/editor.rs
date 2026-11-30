@@ -3825,6 +3825,7 @@ impl EditorData {
                         );
                         return;
                     }
+                    let item = editor.class_row_import_guard(&item);
                     if let Err(err) = editor.apply_completion_item(&item) {
                         tracing::error!("{:?}", err);
                     }
@@ -3833,7 +3834,7 @@ impl EditorData {
                     item.plugin_id,
                     item.item.clone(),
                     move |result| {
-                        let item =
+                        let resolved =
                             if let Ok(ProxyResponse::CompletionResolveResponse {
                                 item,
                             }) = result
@@ -3842,11 +3843,28 @@ impl EditorData {
                             } else {
                                 item.item.clone()
                             };
+                        // PHPantom 1.0.0's resolve can return a class row
+                        // with the WRONG symbol's identity and stripped
+                        // edits; merge_resolved_item keeps the listed
+                        // identity for those rows and adopts the resolved
+                        // item for every other row (the gate re-checks the
+                        // merged edits before apply).
+                        let item =
+                            crate::completion::merge_resolved_item(&item.item, resolved);
                         send(item);
                     },
                 );
-            } else if let Err(err) = self.apply_completion_item(&item.item) {
-                tracing::error!("{:?}", err);
+            } else {
+                let item = if item.source
+                    == crate::completion_sources::CompletionSource::Lsp
+                {
+                    self.class_row_import_guard(&item.item)
+                } else {
+                    item.item.clone()
+                };
+                if let Err(err) = self.apply_completion_item(&item) {
+                    tracing::error!("{:?}", err);
+                }
             }
         }
     }
@@ -4837,6 +4855,26 @@ impl EditorData {
             completion.status != CompletionStatus::Inactive
                 && !completion.filtered_items.is_empty()
         })
+    }
+
+    /// Apply-time post-condition for server class rows: the inserted name
+    /// must resolve to the row's class in the CURRENT buffer. Thin wrapper
+    /// over completion::guard_class_item, which owns the logic and the
+    /// item-level tests. Blade/projected sessions are skipped there and
+    /// stay UNGUARDED (recorded limitation: the race and the resolve bug
+    /// can still bite inside @php blocks).
+    fn class_row_import_guard(&self, item: &CompletionItem) -> CompletionItem {
+        let projected = self.doc().projection.get_untracked().is_some();
+        let buffer = self
+            .doc()
+            .buffer
+            .with_untracked(|buffer| buffer.to_string());
+        crate::completion::guard_class_item(
+            item,
+            crate::completion_sources::CompletionSource::Lsp,
+            projected,
+            &buffer,
+        )
     }
 
     pub(crate) fn apply_completion_item(

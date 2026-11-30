@@ -13,6 +13,7 @@ use lsp_types::{
     CompletionItem, CompletionResponse, CompletionTextEdit, InsertTextFormat,
     Position,
 };
+use lapce_php::import::ImportContext;
 use nucleo::Utf32Str;
 
 use crate::{
@@ -171,6 +172,360 @@ pub fn accept_gate(
         }
         _ => AcceptGate::Apply,
     }
+}
+
+/// A `use` line from a server's additionalTextEdits.
+enum UseEdit {
+    /// `use Fqcn;` or `use Fqcn as Alias;` -> (fqcn, alias).
+    ClassImport(String, String),
+    /// `use function` / `use const`: not a class import; the check skips it.
+    NotClass,
+    /// Looks like a use line but not a simple class import (grouped, ...).
+    Malformed,
+}
+
+fn parse_use_edit(new_text: &str) -> Option<UseEdit> {
+    let t = new_text.trim();
+    let head = t.get(..3)?;
+    if !head.eq_ignore_ascii_case("use") {
+        return None;
+    }
+    if !t[3..].chars().next().is_some_and(|c| c.is_whitespace()) {
+        return None;
+    }
+    let body = t[3..].trim().strip_suffix(';')?.trim();
+    if body.contains('{') || body.contains(',') {
+        return Some(UseEdit::Malformed);
+    }
+    let lower = body.to_ascii_lowercase();
+    if lower.starts_with("function ") || lower.starts_with("const ") {
+        return Some(UseEdit::NotClass);
+    }
+    let tokens: Vec<&str> = body.split_whitespace().collect();
+    match tokens.as_slice() {
+        [full] => {
+            let fq = full.trim_start_matches('\\');
+            let short = fq.rsplit('\\').next().unwrap_or(fq);
+            if fq.is_empty() || short.is_empty() {
+                return Some(UseEdit::Malformed);
+            }
+            Some(UseEdit::ClassImport(fq.to_owned(), short.to_owned()))
+        }
+        [full, kw, alias] if kw.eq_ignore_ascii_case("as") && !alias.is_empty() => {
+            let fq = full.trim_start_matches('\\');
+            if fq.is_empty() {
+                return Some(UseEdit::Malformed);
+            }
+            Some(UseEdit::ClassImport(fq.to_owned(), (*alias).to_owned()))
+        }
+        _ => Some(UseEdit::Malformed),
+    }
+}
+
+/// Split a rendered completion insert into the class-name token and the
+/// snippet/text tail: `Str()$0` -> (`Str`, `()$0`).
+fn split_leading_name(insert: &str) -> (&str, &str) {
+    let end = insert
+        .char_indices()
+        .take_while(|(_, c)| c.is_alphanumeric() || *c == '_' || *c == '\\')
+        .map(|(i, c)| i + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    insert.split_at(end)
+}
+
+fn escape_snippet(name: &str, snippet: bool) -> String {
+    if snippet {
+        name.replace('\\', "\\\\")
+    } else {
+        name.to_owned()
+    }
+}
+
+/// What an accepted server class row must change so the inserted name
+/// resolves to the row's class in the CURRENT buffer.
+#[derive(Debug)]
+pub struct ClassImportFix {
+    /// Replacement rendered insert (insert_text / text_edit.new_text); None
+    /// keeps the row's text.
+    pub insert: Option<String>,
+    /// Drop the row's class-import additional edit.
+    pub drop_edit: bool,
+    /// Why, for the apply log.
+    pub reason: &'static str,
+}
+
+/// Apply-time post-condition for a server class row: the inserted name must
+/// resolve to the row's class in the CURRENT buffer. PHPantom computes its
+/// import edit on its own document snapshot, which lags the editor by a few
+/// milliseconds (probed on 1.0.0: a completion requested in the same
+/// millisecond as the didChange gets the pre-import document), and its
+/// resolve can return the row bare. A stale plain `use` then collides with
+/// an existing alias, and a missing edit binds the inserted short name to
+/// the WRONG class with no error. The session gate cannot catch either: it
+/// compares the editor's revision, not the server's document version. Any
+/// doubt rewrites the insert to the absolute `\Fqcn` and drops the import
+/// edit, which always compiles. Returns None when the row applies as is.
+pub fn class_import_fix(
+    source: &str,
+    insert: &str,
+    edit_new_text: Option<&str>,
+    fqcn_hint: Option<&str>,
+    snippet: bool,
+) -> Option<ClassImportFix> {
+    let parsed = edit_new_text.map(parse_use_edit);
+    if let Some(Some(UseEdit::NotClass)) = &parsed {
+        return None;
+    }
+    let edit = parsed.flatten();
+    let hint = fqcn_hint
+        .map(|h| h.trim().trim_start_matches('\\').to_owned())
+        .filter(|h| !h.is_empty());
+    let fqcn = match (&hint, &edit) {
+        (Some(h), _) => Some(h.clone()),
+        (None, Some(UseEdit::ClassImport(fq, _))) => Some(fq.clone()),
+        _ => None,
+    }?;
+    // Doubt: the edit's class disagrees with the row's identity.
+    if let (Some(_), Some(UseEdit::ClassImport(efq, _))) = (&hint, &edit) {
+        if !efq.eq_ignore_ascii_case(&fqcn) {
+            return Some(absolute_fix(&fqcn, insert, true, snippet, "server import edit disagrees with the row's class"));
+        }
+    }
+    let ctx = ImportContext::parse(source);
+    let (name, tail) = split_leading_name(insert);
+    let edit_is_class = matches!(edit, Some(UseEdit::ClassImport(..)) | Some(UseEdit::Malformed));
+    if ctx.is_ambiguous() {
+        return Some(absolute_fix(&fqcn, insert, edit_is_class, snippet, "file header is not safely parseable"));
+    }
+    // (a) The class is already imported, under any alias: drop a redundant
+    // server edit and use the bound name.
+    if let Some(bound) = ctx.bound_alias(&fqcn) {
+        if name.eq_ignore_ascii_case(bound) {
+            return edit_is_class.then(|| ClassImportFix {
+                insert: None,
+                drop_edit: true,
+                reason: "class already imported; dropped a redundant server use edit",
+            });
+        }
+        return Some(ClassImportFix {
+            insert: Some(escape_snippet(bound, snippet) + tail),
+            drop_edit: edit_is_class,
+            reason: "class already imported under another name; using the bound alias",
+        });
+    }
+    match &edit {
+        Some(UseEdit::ClassImport(efq, alias)) => {
+            // (b) The alias the edit would bind is taken by another class.
+            if ctx.name_taken(alias) {
+                return Some(absolute_fix(&fqcn, insert, true, snippet, "import alias already bound to a different class"));
+            }
+            // (c)/(d): resolve the inserted name with the edit applied.
+            let ok = ctx
+                .resolve(name, Some((efq.as_str(), alias.as_str())))
+                .is_some_and(|r| r.eq_ignore_ascii_case(&fqcn));
+            if ok {
+                None
+            } else {
+                Some(absolute_fix(&fqcn, insert, true, snippet, "server insert does not resolve to the row's class"))
+            }
+        }
+        Some(UseEdit::Malformed) => {
+            if hint.is_some() {
+                Some(absolute_fix(&fqcn, insert, true, snippet, "server use edit is not a simple class import"))
+            } else {
+                None
+            }
+        }
+        Some(UseEdit::NotClass) => None,
+        None => {
+            // Edit-less row (resolve dropped the edit, or none was sent):
+            // the bare name must still resolve to the row's class.
+            let ok = ctx
+                .resolve(name, None)
+                .is_some_and(|r| r.eq_ignore_ascii_case(&fqcn));
+            if ok {
+                None
+            } else {
+                Some(absolute_fix(&fqcn, insert, false, snippet, "edit-less class row name resolves to another class"))
+            }
+        }
+    }
+}
+
+fn absolute_fix(fqcn: &str, insert: &str, drop_edit: bool, snippet: bool, reason: &'static str) -> ClassImportFix {
+    let (_, tail) = split_leading_name(insert);
+    ClassImportFix {
+        insert: Some(escape_snippet(&format!("\\{fqcn}"), snippet) + tail),
+        drop_edit,
+        reason,
+    }
+}
+
+/// Whether the row is a class-like completion (the LSP kind, or
+/// PHPantom's data.k marker for servers that do not set kinds).
+fn is_class_row(item: &CompletionItem) -> bool {
+    matches!(
+        item.kind,
+        Some(kind)
+            if kind == lsp_types::CompletionItemKind::CLASS
+                || kind == lsp_types::CompletionItemKind::INTERFACE
+                || kind == lsp_types::CompletionItemKind::ENUM
+    ) || item
+        .data
+        .as_ref()
+        .and_then(|data| data.get("k"))
+        .and_then(serde_json::Value::as_str)
+        == Some("class")
+}
+
+/// Item-level form of the apply-time class-row guard, run against the
+/// CURRENT buffer text (see class_import_fix for the failure modes).
+/// Returns the row unchanged when it applies as sent; otherwise the import
+/// edit is removed and/or the insert rewritten to the absolute `\Fqcn`
+/// (snippet tail kept), and the fix is logged at info level.
+///
+/// Skips: non-LSP sources, projected (Blade) sessions - their edits are
+/// mapped in source coordinates by the projection path, which owns their
+/// freshness; the race and the resolve bug are UNGUARDED there (recorded
+/// limitation) - and rows that are not class-likes. The rewrite lands
+/// where the client reads it: text_edit (both the Edit and the
+/// InsertAndReplace variant) takes precedence over insert_text at apply
+/// time, so with a text_edit present the new_text is rewritten and
+/// insert_text is left alone.
+pub fn guard_class_item(
+    item: &CompletionItem,
+    source: CompletionSource,
+    projected: bool,
+    buffer: &str,
+) -> CompletionItem {
+    let mut item = item.clone();
+    if projected || source != CompletionSource::Lsp {
+        return item;
+    }
+    if !is_class_row(&item) {
+        return item;
+    }
+    let edit_index = item.additional_text_edits.as_ref().and_then(|edits| {
+        edits.iter().position(|edit| {
+            let t = edit.new_text.trim_start();
+            t.get(..3).is_some_and(|h| h.eq_ignore_ascii_case("use"))
+                && t[3..].chars().next().is_some_and(|c| c.is_whitespace())
+        })
+    });
+    let edit_text = edit_index.and_then(|i| {
+        item.additional_text_edits
+            .as_ref()
+            .map(|edits| edits[i].new_text.clone())
+    });
+    let fqcn_hint = item
+        .data
+        .as_ref()
+        .and_then(|data| data.get("m"))
+        .and_then(serde_json::Value::as_str);
+    if edit_text.is_none() && fqcn_hint.is_none() {
+        return item;
+    }
+    let snippet = item.insert_text_format == Some(InsertTextFormat::SNIPPET);
+    // What the client will insert: text_edit wins over insert_text (LSP).
+    let rendered = match &item.text_edit {
+        Some(CompletionTextEdit::Edit(edit)) => edit.new_text.clone(),
+        Some(CompletionTextEdit::InsertAndReplace(edit)) => edit.new_text.clone(),
+        None => item
+            .insert_text
+            .clone()
+            .unwrap_or_else(|| item.label.clone()),
+    };
+    let Some(fix) =
+        class_import_fix(buffer, &rendered, edit_text.as_deref(), fqcn_hint, snippet)
+    else {
+        return item;
+    };
+    tracing::info!(
+        "completion class-row fix for `{}`: {} (import edit dropped: {})",
+        item.label,
+        fix.reason,
+        fix.drop_edit
+    );
+    if fix.drop_edit {
+        if let (Some(i), Some(edits)) =
+            (edit_index, item.additional_text_edits.as_mut())
+        {
+            edits.remove(i);
+            if edits.is_empty() {
+                item.additional_text_edits = None;
+            }
+        }
+    }
+    if let Some(insert) = fix.insert {
+        match item.text_edit.as_mut() {
+            Some(CompletionTextEdit::Edit(edit)) => edit.new_text = insert,
+            Some(CompletionTextEdit::InsertAndReplace(edit)) => {
+                edit.new_text = insert
+            }
+            None => item.insert_text = Some(insert),
+        }
+    }
+    item
+}
+
+/// completionItem/resolve semantics differ per server, so the merge is
+/// scoped. For a PHPantom CLASS row (class-like kind or data.k, carrying
+/// its data.m FQCN marker) resolve is NOT trusted for identity - probed
+/// on the pinned 1.0.0: resolving the aliased Psy\Util\Str row returns
+/// detail Illuminate\Support\Str with a bare insertText and
+/// additionalTextEdits null (the resolve looks the row up by short name
+/// against the current document). For every other row and server the OLD
+/// behavior applies: resolve is the legitimate lazy source of
+/// additionalTextEdits/textEdit/insertText (rust-analyzer,
+/// typescript-language-server style), so the resolved item is adopted and
+/// the listed edits are restored only when resolve returned none.
+pub fn merge_resolved_item(
+    listed: &CompletionItem,
+    resolved: CompletionItem,
+) -> CompletionItem {
+    let phpantom_class_row = is_class_row(listed)
+        && listed
+            .data
+            .as_ref()
+            .and_then(|data| data.get("m"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|m| !m.trim().is_empty());
+    if !phpantom_class_row {
+        let mut resolved = resolved;
+        let resolved_has = resolved
+            .additional_text_edits
+            .as_ref()
+            .is_some_and(|edits| !edits.is_empty());
+        if !resolved_has {
+            if let Some(edits) = &listed.additional_text_edits {
+                if !edits.is_empty() {
+                    resolved.additional_text_edits = Some(edits.clone());
+                }
+            }
+        }
+        return resolved;
+    }
+    // PHPantom class row: identity (label, kind, data), the insert and
+    // additionalTextEdits stay the listed row's. Detail and documentation
+    // are display-only enrichment and BOTH are dropped when the resolved
+    // detail names a different class - those docs describe the wrong
+    // symbol.
+    let mut merged = listed.clone();
+    let detail_differs = match (&resolved.detail, &listed.detail) {
+        (Some(r), Some(l)) => !r.eq_ignore_ascii_case(l),
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if !detail_differs {
+        if resolved.documentation.is_some() {
+            merged.documentation = resolved.documentation;
+        }
+        if merged.detail.is_none() {
+            merged.detail = resolved.detail;
+        }
+    }
+    merged
 }
 
 #[derive(Clone)]
@@ -2408,6 +2763,455 @@ mod accept_gate_tests {
             AcceptGate::Apply
         );
     }
+    fn class_fix(source: &str, insert: &str, edit: Option<&str>, hint: Option<&str>) -> Option<ClassImportFix> {
+        class_import_fix(source, insert, edit, hint, false)
+    }
+
+    #[test]
+    fn stale_plain_edit_with_class_already_imported_drops_the_redundant_use() {
+        // (a) didChange landed; the stale row still carries the plain edit.
+        let fix = class_fix(
+            "<?php\nnamespace App;\nuse Illuminate\\Support\\Str;\nclass C {}\n",
+            "Str()$0",
+            Some("\nuse Illuminate\\Support\\Str;\n"),
+            None,
+        )
+        .unwrap();
+        assert!(fix.drop_edit);
+        assert_eq!(fix.insert, None, "bound alias IS Str; insert unchanged");
+    }
+
+    #[test]
+    fn different_fqcn_collision_inserts_absolute() {
+        // (b) the h03 race shape: buffer has Dotenv\Util\Str, the stale
+        // plain edit would collide.
+        let fix = class_fix(
+            "<?php\nnamespace App;\nuse Dotenv\\Util\\Str;\nclass C {}\n",
+            "Str()$0",
+            Some("\nuse Illuminate\\Support\\Str;\n"),
+            None,
+        )
+        .unwrap();
+        assert!(fix.drop_edit);
+        assert_eq!(fix.insert.as_deref(), Some("\\Illuminate\\Support\\Str()$0"));
+    }
+
+    #[test]
+    fn alias_already_bound_inserts_the_bound_alias() {
+        // (c)
+        let fix = class_fix(
+            "<?php\nnamespace App;\nuse Illuminate\\Support\\Str as SupportStr;\nclass C {}\n",
+            "Str()$0",
+            Some("\nuse Illuminate\\Support\\Str;\n"),
+            None,
+        )
+        .unwrap();
+        assert!(fix.drop_edit);
+        assert_eq!(fix.insert.as_deref(), Some("SupportStr()$0"));
+    }
+
+    #[test]
+    fn use_function_is_not_a_class_collision() {
+        // (d) a function import binds in the function namespace only.
+        assert!(class_fix(
+            "<?php\nnamespace App;\nuse function Dotenv\\Util\\Str;\nclass C {}\n",
+            "Str()$0",
+            Some("\nuse Illuminate\\Support\\Str;\n"),
+            None,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn collision_match_is_case_insensitive() {
+        // (e)
+        let fix = class_fix(
+            "<?php\nnamespace App;\nuse Dotenv\\Util\\STR;\nclass C {}\n",
+            "Str()$0",
+            Some("\nuse Illuminate\\Support\\Str;\n"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(fix.insert.as_deref(), Some("\\Illuminate\\Support\\Str()$0"));
+    }
+
+    #[test]
+    fn crlf_buffer_collision_inserts_absolute() {
+        // (f)
+        let fix = class_fix(
+            "<?php\r\nnamespace App;\r\nuse Dotenv\\Util\\Str;\r\nclass C {}\r\n",
+            "Str()$0",
+            Some("\nuse Illuminate\\Support\\Str;\n"),
+            None,
+        )
+        .unwrap();
+        assert!(fix.drop_edit);
+        assert_eq!(fix.insert.as_deref(), Some("\\Illuminate\\Support\\Str()$0"));
+    }
+
+    #[test]
+    fn edit_less_class_row_with_wrong_binding_goes_absolute() {
+        // The Race11 anomaly: bare row, no edit; `Str` would bind to
+        // Illuminate's class with no error.
+        let fix = class_fix(
+            "<?php\nnamespace App;\nuse Illuminate\\Support\\Str;\nclass C {}\n",
+            "Str",
+            None,
+            Some("Psy\\Util\\Str"),
+        )
+        .unwrap();
+        assert!(!fix.drop_edit);
+        assert_eq!(fix.insert.as_deref(), Some("\\Psy\\Util\\Str"));
+    }
+
+    #[test]
+    fn alias_aware_server_edit_applies_as_is() {
+        assert!(class_fix(
+            "<?php\nnamespace App;\nuse Dotenv\\Util\\Str;\nclass C {}\n",
+            "SupportStr()$0",
+            Some("use Illuminate\\Support\\Str as SupportStr;\n"),
+            None,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn clean_server_edit_applies_as_is() {
+        assert!(class_fix(
+            "<?php\nnamespace App;\nclass C {}\n",
+            "Str()$0",
+            Some("\nuse Illuminate\\Support\\Str;\n"),
+            None,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn snippet_format_escapes_the_absolute_name() {
+        let fix = class_import_fix(
+            "<?php\nnamespace App;\nuse Dotenv\\Util\\Str;\nclass C {}\n",
+            "Str()$0",
+            Some("\nuse Illuminate\\Support\\Str;\n"),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(fix.insert.as_deref(), Some("\\\\Illuminate\\\\Support\\\\Str()$0"));
+    }
+
+    #[test]
+    fn ambiguous_header_falls_back_to_absolute() {
+        let fix = class_fix(
+            "<?php\nnamespace A;\nnamespace B;\nclass C {}\n",
+            "Str()$0",
+            Some("\nuse Illuminate\\Support\\Str;\n"),
+            None,
+        )
+        .unwrap();
+        assert!(fix.drop_edit);
+        assert_eq!(fix.insert.as_deref(), Some("\\Illuminate\\Support\\Str()$0"));
+    }
+
+    #[test]
+    fn edit_disagreeing_with_row_identity_goes_absolute() {
+        let fix = class_fix(
+            "<?php\nnamespace App;\nclass C {}\n",
+            "Str()$0",
+            Some("\nuse Other\\Str;\n"),
+            Some("Illuminate\\Support\\Str"),
+        )
+        .unwrap();
+        assert!(fix.drop_edit);
+        assert_eq!(fix.insert.as_deref(), Some("\\Illuminate\\Support\\Str()$0"));
+    }
+
+    /// The recorded PHPantom 1.0.0 probe pair (probe_psy_standalone.py):
+    /// the listed Psy\Util\Str row is alias-aware; its resolve response is
+    /// the WRONG symbol (Illuminate) with a bare insert and no edits.
+    const PSY_BUFFER: &str = "<?php\nnamespace App;\nuse Illuminate\\Support\\Str;\nclass PsyProbe {\n    public function first(): void {\n        Str::make();\n    }\n    public function second(): void {\n        new St\n    }\n}\n";
+
+    fn psy_listed_row() -> CompletionItem {
+        let mut item = CompletionItem::default();
+        item.label = "Str".to_string();
+        item.kind = Some(lsp_types::CompletionItemKind::CLASS);
+        item.detail = Some("Psy\\Util\\Str".to_string());
+        item.insert_text = Some("UtilStr()$0".to_string());
+        item.insert_text_format = Some(InsertTextFormat::SNIPPET);
+        item.additional_text_edits = Some(vec![lsp_types::TextEdit::new(
+            lsp_types::Range::default(),
+            "use Psy\\Util\\Str as UtilStr;\n".to_string(),
+        )]);
+        item.data = Some(serde_json::json!({
+            "c": "", "m": "Psy\\Util\\Str", "k": "class",
+            "u": "file:///probe/PsyProbe.php"
+        }));
+        item
+    }
+
+    fn psy_resolved_row() -> CompletionItem {
+        let mut item = CompletionItem::default();
+        item.label = "Str".to_string();
+        item.detail = Some("Illuminate\\Support\\Str".to_string());
+        item.insert_text = Some("Str()$0".to_string());
+        item.insert_text_format = Some(InsertTextFormat::SNIPPET);
+        item.documentation =
+            Some(lsp_types::Documentation::String("docs".to_string()));
+        item
+    }
+
+    #[test]
+    fn resolve_merge_keeps_the_listed_row_identity_and_edits() {
+        let merged = merge_resolved_item(&psy_listed_row(), psy_resolved_row());
+        // Insert, edits, detail and data stay the LISTED row's.
+        assert_eq!(merged.insert_text.as_deref(), Some("UtilStr()$0"));
+        assert_eq!(merged.detail.as_deref(), Some("Psy\\Util\\Str"));
+        assert_eq!(
+            merged.additional_text_edits.as_ref().map(|e| e.len()),
+            Some(1)
+        );
+        assert_eq!(
+            merged
+                .data
+                .as_ref()
+                .and_then(|d| d.get("m"))
+                .and_then(serde_json::Value::as_str),
+            Some("Psy\\Util\\Str")
+        );
+        // The resolved detail names a DIFFERENT class, so its
+        // documentation is dropped too: it describes the wrong symbol.
+        assert!(merged.documentation.is_none());
+        // When the resolved detail confirms the same class, docs enrich.
+        let mut matching = psy_resolved_row();
+        matching.detail = Some("Psy\\Util\\Str".to_string());
+        let merged = merge_resolved_item(&psy_listed_row(), matching);
+        assert!(matches!(
+            merged.documentation,
+            Some(lsp_types::Documentation::String(_))
+        ));
+        // The merged row passes the apply-time guard unchanged.
+        let guarded =
+            guard_class_item(&merged, CompletionSource::Lsp, false, PSY_BUFFER);
+        assert_eq!(guarded.insert_text.as_deref(), Some("UtilStr()$0"));
+        assert_eq!(
+            guarded.additional_text_edits.as_ref().map(|e| e.len()),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn resolve_merge_adopts_resolved_edits_for_other_rows() {
+        // Non-class row: resolve is the legitimate lazy source of edits
+        // (rust-analyzer / typescript-language-server style).
+        let mut listed = CompletionItem::default();
+        listed.label = "make".to_string();
+        listed.kind = Some(lsp_types::CompletionItemKind::METHOD);
+        let mut resolved = listed.clone();
+        resolved.text_edit = Some(CompletionTextEdit::Edit(lsp_types::TextEdit::new(
+            lsp_types::Range::default(),
+            "make()".to_string(),
+        )));
+        resolved.additional_text_edits = Some(vec![lsp_types::TextEdit::new(
+            lsp_types::Range::default(),
+            "use Psy\\Util\\Str;\n".to_string(),
+        )]);
+        let merged = merge_resolved_item(&listed, resolved);
+        assert_eq!(
+            merged.additional_text_edits.as_ref().map(|e| e.len()),
+            Some(1)
+        );
+        assert!(matches!(merged.text_edit, Some(CompletionTextEdit::Edit(_))));
+        // A class-kind row WITHOUT the PHPantom data.m marker also follows
+        // the resolved item.
+        let mut listed = CompletionItem::default();
+        listed.label = "Str".to_string();
+        listed.kind = Some(lsp_types::CompletionItemKind::CLASS);
+        let mut resolved = listed.clone();
+        resolved.additional_text_edits = Some(vec![lsp_types::TextEdit::new(
+            lsp_types::Range::default(),
+            "use Vendor\\Package\\Str;\n".to_string(),
+        )]);
+        let merged = merge_resolved_item(&listed, resolved);
+        assert_eq!(
+            merged.additional_text_edits.unwrap()[0].new_text,
+            "use Vendor\\Package\\Str;\n"
+        );
+    }
+
+    #[test]
+    fn resolve_merge_restores_listed_edits_when_resolve_returns_bare() {
+        let mut listed = CompletionItem::default();
+        listed.label = "make".to_string();
+        listed.kind = Some(lsp_types::CompletionItemKind::METHOD);
+        listed.additional_text_edits = Some(vec![lsp_types::TextEdit::new(
+            lsp_types::Range::default(),
+            "use A\\B;\n".to_string(),
+        )]);
+        let mut resolved = CompletionItem::default();
+        resolved.label = "make".to_string();
+        let merged = merge_resolved_item(&listed, resolved);
+        assert_eq!(
+            merged.additional_text_edits.unwrap()[0].new_text,
+            "use A\\B;\n"
+        );
+    }
+
+    #[test]
+    fn guard_item_fixes_the_anomaly_shape() {
+        // The old wholesale-merge shape: the listed alias edit with the
+        // resolved bare insert.
+        let mut bad = psy_listed_row();
+        bad.insert_text = Some("Str()$0".to_string());
+        let guarded =
+            guard_class_item(&bad, CompletionSource::Lsp, false, PSY_BUFFER);
+        assert!(guarded.additional_text_edits.is_none());
+        assert_eq!(
+            guarded.insert_text.as_deref(),
+            Some("\\\\Psy\\\\Util\\\\Str()$0")
+        );
+    }
+
+    #[test]
+    fn guard_item_insert_always_resolves_to_the_row_class() {
+        // Post-condition, all four shapes: after the guard, the insert's
+        // leading name must resolve to the row's own FQCN (data.m) in the
+        // current buffer, counting a surviving use edit as applied. This
+        // replaces the stricter "a dropped edit implies an absolute
+        // insert" rule, which was wrong for case (a): when the buffer
+        // already imports the row's class, the duplicate edit MUST be
+        // dropped (a repeated `use` is a PHP fatal) and the short insert
+        // is correct because the name already binds the right class.
+        let mut anomaly = psy_listed_row();
+        anomaly.insert_text = Some("Str()$0".to_string());
+        let mut stale_plain = psy_listed_row();
+        stale_plain.detail = Some("Illuminate\\Support\\Str".to_string());
+        stale_plain.insert_text = Some("Str()$0".to_string());
+        stale_plain.additional_text_edits = Some(vec![lsp_types::TextEdit::new(
+            lsp_types::Range::default(),
+            "use Illuminate\\Support\\Str;\n".to_string(),
+        )]);
+        stale_plain.data = Some(serde_json::json!({
+            "c": "", "m": "Illuminate\\Support\\Str", "k": "class",
+            "u": "file:///probe/PsyProbe.php"
+        }));
+        let mut edit_less = psy_listed_row();
+        edit_less.insert_text = Some("Str()$0".to_string());
+        edit_less.additional_text_edits = None;
+        let consistent = psy_listed_row();
+        let cases = [
+            ("anomaly", anomaly),
+            ("stale-plain", stale_plain),
+            ("edit-less", edit_less),
+            ("consistent", consistent),
+        ];
+        let mut guarded_inserts: Vec<(&str, String)> = Vec::new();
+        for (case, item) in cases {
+            let guarded =
+                guard_class_item(&item, CompletionSource::Lsp, false, PSY_BUFFER);
+            let insert = guarded
+                .text_edit
+                .as_ref()
+                .map(|te| match te {
+                    CompletionTextEdit::Edit(e) => e.new_text.clone(),
+                    CompletionTextEdit::InsertAndReplace(e) => e.new_text.clone(),
+                })
+                .or_else(|| guarded.insert_text.clone())
+                .unwrap_or_else(|| guarded.label.clone());
+            let hint = guarded
+                .data
+                .as_ref()
+                .and_then(|d| d.get("m"))
+                .and_then(serde_json::Value::as_str)
+                .expect("guarded class rows carry data.m");
+            let extra = guarded.additional_text_edits.as_ref().and_then(|edits| {
+                edits.iter().find_map(|e| match parse_use_edit(&e.new_text) {
+                    Some(UseEdit::ClassImport(fq, alias)) => Some((fq, alias)),
+                    _ => None,
+                })
+            });
+            // Snippet rows carry escaped backslashes (a doubled backslash
+            // renders as one); resolve models PHP source text, so unescape
+            // before splitting. The escaped form itself is asserted below:
+            // it is what the editor must insert through the snippet
+            // parser, which drops lone backslashes.
+            let name_source =
+                if guarded.insert_text_format == Some(InsertTextFormat::SNIPPET) {
+                    insert.replace("\\\\", "\\")
+                } else {
+                    insert.clone()
+                };
+            let (name, _) = split_leading_name(&name_source);
+            let resolved = ImportContext::parse(PSY_BUFFER).resolve(
+                name,
+                extra.as_ref()
+                    .map(|(fq, alias)| (fq.as_str(), alias.as_str())),
+            );
+            assert!(
+                resolved
+                    .as_deref()
+                    .is_some_and(|r| r.eq_ignore_ascii_case(hint.trim_start_matches('\\'))),
+                "case {case}: guarded insert `{insert}` resolves to {resolved:?}, not the row's {hint}"
+            );
+            guarded_inserts.push((case, insert));
+        }
+        // The anomaly and edit-less shapes must come out absolute.
+        for (case, insert) in &guarded_inserts {
+            if *case == "anomaly" || *case == "edit-less" {
+                assert_eq!(
+                    insert.as_str(),
+                    "\\\\Psy\\\\Util\\\\Str()$0",
+                    "case {case}: expected the absolute fallback"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn guard_item_rewrites_insert_and_replace_text_edits() {
+        let mut item = psy_listed_row();
+        item.insert_text = None;
+        item.additional_text_edits = None;
+        item.text_edit = Some(CompletionTextEdit::InsertAndReplace(
+            lsp_types::InsertReplaceEdit {
+                new_text: "Str()$0".to_string(),
+                insert: lsp_types::Range::default(),
+                replace: lsp_types::Range::default(),
+            },
+        ));
+        let guarded =
+            guard_class_item(&item, CompletionSource::Lsp, false, PSY_BUFFER);
+        // insert_text must NOT be set: text_edit has apply precedence.
+        assert!(guarded.insert_text.is_none());
+        let Some(CompletionTextEdit::InsertAndReplace(edit)) = guarded.text_edit
+        else {
+            panic!("text_edit variant changed");
+        };
+        assert_eq!(edit.new_text, "\\\\Psy\\\\Util\\\\Str()$0");
+    }
+
+    #[test]
+    fn guard_item_skips_non_lsp_sources_projections_and_non_class_rows() {
+        let mut bad = psy_listed_row();
+        bad.insert_text = Some("Str()$0".to_string());
+        for (source, projected) in [
+            (CompletionSource::Native, false),
+            (CompletionSource::Lsp, true),
+        ] {
+            let guarded = guard_class_item(&bad, source, projected, PSY_BUFFER);
+            assert_eq!(guarded.insert_text.as_deref(), Some("Str()$0"));
+            assert_eq!(
+                guarded.additional_text_edits.as_ref().map(|e| e.len()),
+                Some(1)
+            );
+        }
+        let mut non_class = psy_listed_row();
+        non_class.kind = Some(lsp_types::CompletionItemKind::METHOD);
+        non_class.data = None;
+        non_class.insert_text = Some("Str()$0".to_string());
+        let guarded =
+            guard_class_item(&non_class, CompletionSource::Lsp, false, PSY_BUFFER);
+        assert_eq!(guarded.insert_text.as_deref(), Some("Str()$0"));
+    }
+
     #[test]
     fn second_request_in_the_same_session_after_an_edit_above_is_refused() {
         // The session is kept across requests (same offset and path), so
