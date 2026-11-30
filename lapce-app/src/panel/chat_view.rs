@@ -71,6 +71,8 @@ pub struct ChatData {
     pub history: RwSignal<Vec<Message>>,
     /// `/compact` checkpoint of earlier turns. In memory only; cleared by New Chat.
     pub summary: RwSignal<Option<String>>,
+    /// The active `/goal`, if any.
+    pub goal: RwSignal<Option<GoalRun>>,
     pub session: RwSignal<Session>,
     pub state: RwSignal<RunState>,
     pub mode: RwSignal<Option<crate::agent_loop::Mode>>,
@@ -105,6 +107,24 @@ pub struct ChatData {
     /// Pid of the live ACP agent subprocess, so Stop can signal it while
     /// the worker thread is parked in a blocking read.
     acp_pid: Arc<Mutex<Option<u32>>>,
+}
+/// Where a `/goal` is in its round.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GoalPhase {
+    /// The Act run is working.
+    Working,
+    /// Proposal staged: owner reviews, applies, saves, then runs verify.
+    Review,
+    /// The verify command is running.
+    Verifying,
+}
+/// The active `/goal`, if any. In memory only.
+#[derive(Clone)]
+pub struct GoalRun {
+    pub goal: crate::goal::Goal,
+    pub phase: GoalPhase,
+    pub status: String,
+    pub cancel: Arc<AtomicBool>,
 }
 /// One Act run_command awaiting a per-command owner decision.
 #[derive(Clone)]
@@ -186,6 +206,7 @@ impl ChatData {
             completed_seconds: cx.create_rw_signal(None),
             error: cx.create_rw_signal(error),
             summary: cx.create_rw_signal(None),
+            goal: cx.create_rw_signal(None),
             history: cx.create_rw_signal({
                 // Restarted runs cannot promote partial assistant output into history.
                 let count =
@@ -453,6 +474,10 @@ fn send(tab: &WindowTabData) {
                 crate::agent_loop::Mode::Ask,
                 &chat::grill_me_prompt(&text),
             );
+            return;
+        }
+        Some(Ok(chat::SlashCommand::Goal(spec))) => {
+            start_goal(tab, spec);
             return;
         }
         Some(Ok(chat::SlashCommand::Fork)) => {
@@ -1232,10 +1257,14 @@ fn send_agent(tab: &WindowTabData, mode: crate::agent_loop::Mode, prompt: &str) 
                     } else {
                         reply.set(text);
                     }
+                    goal_after_round(&done, &review_tab);
                     done.persist(save);
                 }
                 AgentUpdate::Error(error) => {
                     done.error.set(error);
+                    if done.goal.get_untracked().is_some() {
+                        done.goal.set(None);
+                    }
                     done.end_active_run();
                     done.pending_command.set(None);
                     done.state.set(RunState::Error);
@@ -1944,6 +1973,247 @@ fn learn_note(tab: &WindowTabData, note: &str) {
     data.input.set(String::new());
     data.error.set(String::new());
     data.persist(save);
+}
+
+/// `/goal <objective> --verify "<command>"`: start round 1. Act proposes,
+/// the owner reviews, applies and saves, the owner runs verify. See goal.rs.
+fn start_goal(tab: &WindowTabData, spec: crate::goal::GoalSpec) {
+    let data = tab.chat.clone();
+    if data.goal.get_untracked().is_some() {
+        data.error.set("A goal is already running. Stop it first.".into());
+        return;
+    }
+    let mut goal = crate::goal::Goal::new(spec);
+    let prompt = goal.start_round();
+    let round = goal.round();
+    data.goal.set(Some(GoalRun {
+        goal,
+        phase: GoalPhase::Working,
+        status: format!("Round {round}: the agent is working."),
+        cancel: Arc::new(AtomicBool::new(false)),
+    }));
+    run_goal_round(tab, &prompt);
+}
+
+/// Start one Act round. send_agent refuses (and sets the error) when
+/// project reads are not approved, the backend is wrong, and so on: then
+/// the run never started and the goal ends.
+fn run_goal_round(tab: &WindowTabData, prompt: &str) {
+    send_agent(tab, crate::agent_loop::Mode::Act, prompt);
+    if !tab.chat.busy.get_untracked() {
+        tab.chat.goal.set(None);
+    }
+}
+
+/// After an Act run finishes: a staged proposal moves the goal to Review;
+/// anything else ends it.
+fn goal_after_round(data: &ChatData, tab: &WindowTabData) {
+    let Some(mut run) = data.goal.get_untracked() else {
+        return;
+    };
+    if run.phase != GoalPhase::Working {
+        return;
+    }
+    // Includes owner approval waits: stricter than the Act loop's own clock.
+    let spent = data
+        .run_started
+        .get_untracked()
+        .map(|t| t.elapsed())
+        .unwrap_or_default();
+    run.goal.add_agent_time(spent);
+    if tab.chat.review.proposal.get_untracked().is_some() {
+        run.phase = GoalPhase::Review;
+        run.status = format!(
+            "Round {}: review the proposal below and Apply it, save the changed files, then run the verify command.",
+            run.goal.round()
+        );
+        data.goal.set(Some(run));
+    } else {
+        data.error.set("Goal stopped: the agent did not produce a reviewable proposal.".into());
+        data.goal.set(None);
+    }
+}
+
+fn push_assistant_note(tab: &WindowTabData, text: String) {
+    let data = tab.chat.clone();
+    let save = tab.common.config.get_untracked().ai_chat.save_history;
+    data.turns.update(|turns| {
+        turns.push(Turn {
+            role: "Assistant",
+            text: tab.scope.create_rw_signal(text),
+            context: "goal".into(),
+            steps: tab.scope.create_rw_signal(Vec::new()),
+        });
+    });
+    data.persist(save);
+}
+
+/// The owner clicked "Run verify". That click is the approval for this
+/// exact command, once. Refuses while a proposal is pending or changed
+/// files are unsaved (the command tests the files on disk).
+fn run_goal_verify(tab: Rc<WindowTabData>) {
+    let data = tab.chat.clone();
+    let Some(mut run) = data.goal.get_untracked() else {
+        return;
+    };
+    if run.phase != GoalPhase::Review {
+        return;
+    }
+    if data.busy.get_untracked() {
+        data.error.set("Wait for the current run to finish first.".into());
+        return;
+    }
+    if data.review.proposal.get_untracked().is_some() {
+        data.error.set("Apply or Reject the pending proposal before running verify.".into());
+        return;
+    }
+    let unsaved = data.review.unsaved_applied_paths(&tab);
+    if !unsaved.is_empty() {
+        data.error.set(format!(
+            "Save these files first, verify tests the files on disk: {}",
+            unsaved.join(", ")
+        ));
+        return;
+    }
+    let Some(root) = tab.workspace.path.clone() else {
+        data.error.set("Open a local project folder first.".into());
+        return;
+    };
+    if !tab.workspace.kind.is_local() {
+        data.error.set("/goal verify runs in a local project folder.".into());
+        return;
+    }
+    let command = run.goal.verify_command().to_string();
+    let cancel = run.cancel.clone();
+    run.phase = GoalPhase::Verifying;
+    run.status = format!("Round {}: running verify: {command}", run.goal.round());
+    data.goal.set(Some(run));
+    data.error.set(String::new());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let finished = floem::ext_event::create_signal_from_channel(rx);
+    let effect_tab = tab.clone();
+    create_effect(move |_| {
+        if let Some((code, output)) = finished.get() {
+            goal_verify_finished(&effect_tab, code, output);
+        }
+    });
+    std::thread::spawn(move || {
+        let result = crate::agent_exec::run_shell_command(
+            &root,
+            &command,
+            crate::goal::VERIFY_TIMEOUT,
+            cancel,
+        );
+        let _ = tx.send(crate::goal::verify_result(result));
+    });
+}
+
+fn goal_verify_finished(tab: &Rc<WindowTabData>, code: Option<i32>, output: String) {
+    let data = tab.chat.clone();
+    let Some(mut run) = data.goal.get_untracked() else {
+        return;
+    };
+    if run.phase != GoalPhase::Verifying {
+        return;
+    }
+    if run.cancel.load(Ordering::Acquire) {
+        data.goal.set(None);
+        return;
+    }
+    let round = run.goal.round();
+    let command = run.goal.verify_command().to_string();
+    match run.goal.on_verify(code, &output) {
+        crate::goal::Verdict::Done => {
+            data.goal.set(None);
+            push_assistant_note(
+                tab,
+                format!("Goal done: `{command}` exited 0 after {round} round(s)."),
+            );
+        }
+        crate::goal::Verdict::Stopped { reason } => {
+            data.goal.set(None);
+            let tail: String = output.chars().rev().take(1500).collect::<Vec<_>>().into_iter().rev().collect();
+            push_assistant_note(
+                tab,
+                format!("{reason}\n\nLast verify output:\n{tail}"),
+            );
+        }
+        crate::goal::Verdict::Retry => {
+            let prompt = run.goal.start_round();
+            run.phase = GoalPhase::Working;
+            run.status = format!("Round {}: the agent is working.", run.goal.round());
+            data.goal.set(Some(run));
+            run_goal_round(tab, &prompt);
+        }
+    }
+}
+
+fn goal_button_style(
+    s: floem::style::Style,
+    config: ReadSignal<Arc<LapceConfig>>,
+) -> floem::style::Style {
+    s.padding_horiz(12.0)
+        .padding_vert(4.0)
+        .border(1.0)
+        .border_radius(4.0)
+        .border_color(config.get().color(LapceColor::LAPCE_BORDER))
+        .cursor(CursorStyle::Pointer)
+        .hover(|s| {
+            s.background(config.get().color(LapceColor::PANEL_HOVERED_BACKGROUND))
+        })
+}
+
+/// The /goal status card: objective, round status, Run verify (after
+/// Apply and save) and Stop.
+fn goal_card(tab: Rc<WindowTabData>) -> impl View {
+    let data = tab.chat.clone();
+    let config = tab.common.config;
+    dyn_stack(
+        move || data.goal.get(),
+        |run| format!("{}|{:?}|{}", run.goal.round(), run.phase, run.status),
+        move |run| {
+            let objective = run.goal.objective().to_string();
+            let status = run.status.clone();
+            let verify_label = format!("Run verify: {}", run.goal.verify_command());
+            let show_verify = run.phase == GoalPhase::Review;
+            let verify_tab = tab.clone();
+            let stop_tab = tab.clone();
+            v_stack((
+                label(move || format!("Goal: {objective}")).style(|s| s.selectable(false)),
+                label(move || status.clone()).style(|s| s.max_width_full().font_size(11.0)),
+                h_stack((
+                    label(move || verify_label.clone())
+                        .on_click_stop(move |_| run_goal_verify(verify_tab.clone()))
+                        .style(move |s| {
+                            goal_button_style(s, config).apply_if(!show_verify, |s| s.hide())
+                        }),
+                    label(|| "Stop goal".to_string())
+                        .on_click_stop(move |_| {
+                            let chat = stop_tab.chat.clone();
+                            if let Some(g) = chat.goal.get_untracked() {
+                                g.cancel.store(true, Ordering::Release);
+                            }
+                            chat.goal.set(None);
+                            if chat.busy.get_untracked() {
+                                chat.stop();
+                            }
+                        })
+                        .style(move |s| goal_button_style(s, config)),
+                ))
+                .style(|s| s.gap(8.0)),
+            ))
+            .style(move |s| {
+                s.width_full()
+                    .gap(6.0)
+                    .padding(8.0)
+                    .margin_bottom(8.0)
+                    .border(1.0)
+                    .border_radius(6.0)
+                    .border_color(config.get().color(LapceColor::LAPCE_BORDER))
+            })
+        },
+    )
+    .style(|s| s.flex_col().width_full().min_width(0.0))
 }
 
 /// `/fork`: keep this conversation in saved history and continue in a
@@ -4730,6 +5000,10 @@ pub fn chat_panel(tab: Rc<WindowTabData>) -> impl View {
                             clear.turns.set(Vec::new());
                             clear.history.set(Vec::new());
                             clear.summary.set(None);
+                            if let Some(g) = clear.goal.get_untracked() {
+                                g.cancel.store(true, Ordering::Release);
+                            }
+                            clear.goal.set(None);
                             clear.input.set(String::new());
                             clear.error.set(String::new());
                             clear.review.clear_empty_conversation_feedback();
@@ -5704,6 +5978,7 @@ pub fn chat_panel(tab: Rc<WindowTabData>) -> impl View {
                 .flex_shrink(0.0)
         }),
         pending_command_card(tab.clone()),
+        goal_card(tab.clone()),
         container(crate::agent_review_ui::panel(tab.clone()))
             .style(move |s| s.width_full().min_width(0.0)
                 .apply_if(!conversation_review_visible(show_tools.get(), tools_review.get().is_some(), !tools_error.get().is_empty()), |s| s.hide())),

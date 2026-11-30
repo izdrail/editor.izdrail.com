@@ -281,6 +281,25 @@ impl ReviewData {
             .get_untracked()
             .ok_or_else(|| "Checkpoint storage unavailable".to_string())
     }
+    /// Paths of the latest applied checkpoint whose open buffer has
+    /// unsaved changes. /goal verifies on disk, so these must be saved
+    /// first. A document that cannot be resolved (closed, autosave on)
+    /// is not reported: a closed buffer cannot hold unsaved edits.
+    pub fn unsaved_applied_paths(&self, tab: &WindowTabData) -> Vec<String> {
+        let Some(checkpoint) = self.checkpoint.get_untracked() else {
+            return Vec::new();
+        };
+        let paths: Vec<String> =
+            checkpoint.snapshot.applied.keys().cloned().collect();
+        match Self::docs(tab, paths.into_iter()) {
+            Ok(docs) => docs
+                .iter()
+                .filter(|(_, doc)| !doc.is_pristine())
+                .map(|(path, _)| path.clone())
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
     pub fn apply(
         &self,
         tab: &WindowTabData,

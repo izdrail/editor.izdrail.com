@@ -250,9 +250,8 @@ pub fn knowledge_excerpt(text: &str) -> Option<String> {
 /// `/btw` asks a one-off side question that is not added to the
 /// conversation history. `/learn` stores a user-curated project
 /// knowledge note (row 24 seed); the chat lane folds the newest notes
-/// into later prompts as read-only context. `/goal` is deliberately
-/// absent: it implies autonomous execution, which is the parked Act
-/// mode. Returns None
+/// into later prompts as read-only context. `/goal` runs a bounded,
+/// owner-gated Act loop (see goal.rs). Returns None
 /// when the input is not a command, Some(Err) for unknown or empty
 /// commands so the panel can say so instead of silently chatting.
 /// First-class ACP agent picker entries (name, launch command).
@@ -353,6 +352,8 @@ pub enum SlashCommand {
     /// Branch the conversation: keep the original in saved history and
     /// continue in a copy. Takes no text.
     Fork,
+    /// Bounded Act loop verified by an owner-approved command.
+    Goal(crate::goal::GoalSpec),
     /// Local report of the Chat lane context; takes no text.
     Context,
 }
@@ -367,6 +368,9 @@ pub fn parse_slash(input: &str) -> Option<Result<SlashCommand, String>> {
     let rest = parts.next().unwrap_or("").trim();
     if command == "/compact" {
         return Some(Ok(SlashCommand::Compact(rest.to_string())));
+    }
+    if command == "/goal" {
+        return Some(crate::goal::parse(rest).map(SlashCommand::Goal));
     }
     if command == "/fork" {
         return Some(if rest.is_empty() {
@@ -384,7 +388,7 @@ pub fn parse_slash(input: &str) -> Option<Result<SlashCommand, String>> {
     }
     if !matches!(command, "/plan" | "/ask" | "/btw" | "/learn" | "/grill-me") {
         return Some(Err(format!(
-            "Unknown command {command}. Supported: /plan, /ask, /btw, /learn, /grill-me, /compact, /fork, /context."
+            "Unknown command {command}. Supported: /plan, /ask, /btw, /learn, /grill-me, /compact, /fork, /goal, /context."
         )));
     }
     if rest.is_empty() {
@@ -1639,6 +1643,16 @@ mod cancellation_tests {
     fn context_report_lists_the_summary() {
         let r = context_report(&[], None, Some("we chose pint"), None);
         assert!(r.contains("Compact summary: ~4 tokens (13 bytes)"), "{r}");
+    }
+
+    #[test]
+    fn slash_goal_requires_a_verify_command() {
+        assert!(matches!(
+            parse_slash("/goal make tests pass --verify \"cargo test\""),
+            Some(Ok(SlashCommand::Goal(spec))) if spec.verify == "cargo test"
+        ));
+        assert!(matches!(parse_slash("/goal make tests pass"), Some(Err(_))));
+        assert!(matches!(parse_slash("/goal"), Some(Err(_))));
     }
 
     #[test]

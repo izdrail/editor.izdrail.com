@@ -61,6 +61,26 @@ pub fn parse(rest: &str) -> Result<GoalSpec, String> {
     Ok(GoalSpec { objective: objective.to_string(), verify: verify.to_string() })
 }
 
+/// Map `agent_exec::run_shell_command`'s result to (exit code, output).
+/// Ok is exit 0. `Err("exit N: output")` carries N. Any other Err (timeout,
+/// cancelled, could not start, killed by a signal) has no exit code, and
+/// so can never count as done.
+pub fn verify_result(result: Result<String, String>) -> (Option<i32>, String) {
+    match result {
+        Ok(output) => (Some(0), output),
+        Err(error) => {
+            let parsed = error
+                .strip_prefix("exit ")
+                .and_then(|rest| rest.split_once(": "))
+                .and_then(|(code, out)| code.parse::<i32>().ok().map(|c| (c, out)));
+            match parsed {
+                Some((code, out)) if code != 0 => (Some(code), out.to_string()),
+                _ => (None, error),
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// Verify command exited 0: the goal is done.
@@ -96,6 +116,10 @@ fn tail(text: &str, max: usize) -> String {
 impl Goal {
     pub fn new(spec: GoalSpec) -> Self {
         Goal { spec, round: 0, last_failure: None, agent_time: Duration::ZERO }
+    }
+
+    pub fn objective(&self) -> &str {
+        &self.spec.objective
     }
 
     pub fn round(&self) -> u32 {
@@ -246,6 +270,21 @@ mod tests {
         g.start_round();
         g.add_agent_time(MAX_AGENT_TIME);
         assert_eq!(g.on_verify(Some(0), ""), Verdict::Done);
+    }
+
+    #[test]
+    fn verify_result_maps_shell_results() {
+        assert_eq!(verify_result(Ok("fine".into())), (Some(0), "fine".into()));
+        assert_eq!(
+            verify_result(Err("exit 3: boom\nmore".into())),
+            (Some(3), "boom\nmore".into())
+        );
+        // signal, timeout and cancel have no exit code
+        assert_eq!(verify_result(Err("exit signal: x".into())).0, None);
+        assert_eq!(verify_result(Err("Command timed out after 600s".into())).0, None);
+        assert_eq!(verify_result(Err("Cancelled".into())).0, None);
+        // a bogus "exit 0" error must never read as success
+        assert_eq!(verify_result(Err("exit 0: odd".into())).0, None);
     }
 
     #[test]
