@@ -137,6 +137,8 @@ impl Default for Registry {
                 languages: vec!["php".into(), "blade".into()],
                 command: "laravel-lsp".into(),
                 enabled: false,
+                // Above PHPantom: an explicit opt-in wins in Laravel projects.
+                priority: 200,
                 requires_laravel: true,
                 initialization_options: serde_json::json!({
                     "phpEnvironment": "auto",
@@ -1106,9 +1108,9 @@ command = "/opt/my-phpactor"
             false
         );
         assert!(is_laravel_lsp_default(server));
-        // Neither PHP server runs before the user explicitly opts in.
-        assert!(registry.server("php", true).is_none());
-        assert!(registry.server("blade", false).is_none());
+        // PHPantom is the default PHP server until laravel-lsp is opted in.
+        assert_eq!(registry.server("php", true).unwrap().0, "phpantom");
+        assert_eq!(registry.server("blade", false).unwrap().0, "phpantom");
         let mut own = server.clone();
         own.command = "/opt/laravel-lsp".into();
         assert!(!is_laravel_lsp_default(&own));
@@ -1120,8 +1122,10 @@ command = "/opt/my-phpactor"
         registry.servers.get_mut("laravel-lsp").unwrap().enabled = true;
         assert_eq!(registry.server("php", true).unwrap().0, "laravel-lsp");
         assert_eq!(registry.server("blade", true).unwrap().0, "laravel-lsp");
-        // Outside Laravel there is no implicitly enabled fallback.
-        assert!(registry.server("php", false).is_none());
+        // Outside Laravel the default PHPantom serves.
+        assert_eq!(registry.server("php", false).unwrap().0, "phpantom");
+        // With PHPantom switched off, phpactor is the explicit fallback.
+        registry.servers.get_mut("phpantom").unwrap().enabled = false;
         registry.phpactor_opt_in = true;
         registry.servers.get_mut("php").unwrap().enabled = true;
         assert_eq!(registry.server("php", false).unwrap().0, "php");
