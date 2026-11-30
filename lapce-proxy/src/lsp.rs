@@ -1228,7 +1228,7 @@ mod tests {
         };
         let first = control("status", "first").unwrap();
         assert_eq!(first.state, "running");
-        assert!(first.features.iter().any(|f| f == "Diagnostics"));
+        assert!(first.features.iter().any(|f| f == "Code completion"));
         // Disable: first stops, python goes to the next enabled provider.
         let off = control("disable", "first").unwrap();
         assert_eq!(off.state, "disabled");
