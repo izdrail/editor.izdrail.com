@@ -593,6 +593,14 @@ pub enum LapceWorkbenchCommand {
     #[strum(serialize = "palette.git_log")]
     PaletteGitLog,
 
+    #[strum(message = "Git: File History")]
+    #[strum(serialize = "palette.git_file_log")]
+    PaletteGitFileLog,
+
+    #[strum(message = "Git: Compare With Branch or Tag")]
+    #[strum(serialize = "palette.git_compare")]
+    PaletteGitCompare,
+
     #[strum(message = "List Palette Types")]
     #[strum(serialize = "palette.palette_help")]
     PaletteHelp,
@@ -611,6 +619,12 @@ pub enum LapceWorkbenchCommand {
 
     #[strum(serialize = "source_control.show_commit")]
     ShowGitCommit,
+
+    #[strum(serialize = "source_control.show_file_commit")]
+    ShowGitFileCommit,
+
+    #[strum(serialize = "source_control.diff_reference")]
+    ShowGitRefDiff,
 
     #[strum(serialize = "source_control.checkout_reference")]
     CheckoutReference,

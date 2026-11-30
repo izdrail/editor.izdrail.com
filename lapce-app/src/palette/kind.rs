@@ -48,6 +48,8 @@ pub enum PaletteKind {
     LineEnding,
     SCMReferences,
     GitLog,
+    GitFileLog,
+    GitCompare,
     TerminalProfile,
     DiffFiles,
     HelpAndFile,
@@ -101,6 +103,8 @@ impl PaletteKind {
             | PaletteKind::LineEnding
             | PaletteKind::SCMReferences
             | PaletteKind::GitLog
+            | PaletteKind::GitFileLog
+            | PaletteKind::GitCompare
             | PaletteKind::HelpAndFile
             | PaletteKind::DiffFiles => "",
             #[cfg(windows)]
@@ -218,6 +222,12 @@ impl PaletteKind {
             PaletteKind::GitLog => {
                 Some(LapceWorkbenchCommand::PaletteGitLog)
             }
+            PaletteKind::GitFileLog => {
+                Some(LapceWorkbenchCommand::PaletteGitFileLog)
+            }
+            PaletteKind::GitCompare => {
+                Some(LapceWorkbenchCommand::PaletteGitCompare)
+            }
             PaletteKind::TerminalProfile => None, // InternalCommand::NewTerminal
             PaletteKind::DiffFiles => Some(LapceWorkbenchCommand::DiffFiles),
         }
@@ -274,6 +284,8 @@ impl PaletteKind {
             | PaletteKind::LineEnding
             | PaletteKind::SCMReferences
             | PaletteKind::GitLog
+            | PaletteKind::GitFileLog
+            | PaletteKind::GitCompare
             | PaletteKind::HelpAndFile
             | PaletteKind::DiffFiles => input,
             PaletteKind::PaletteHelp

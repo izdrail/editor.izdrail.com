@@ -2713,6 +2713,8 @@ fn palette_item(
         | PaletteItemContent::ColorTheme { .. }
         | PaletteItemContent::SCMReference { .. }
         | PaletteItemContent::GitLogEntry { .. }
+        | PaletteItemContent::GitFileLogEntry { .. }
+        | PaletteItemContent::GitCompareRef { .. }
         | PaletteItemContent::SCMCreateBranch { .. }
         | PaletteItemContent::TerminalProfile { .. }
         | PaletteItemContent::Worktree { .. }

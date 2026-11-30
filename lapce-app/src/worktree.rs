@@ -439,6 +439,90 @@ pub fn git_log_lines(root: &Path) -> Result<Vec<(String, String)>, String> {
     Ok(stdout.lines().filter_map(parse_git_log_line).collect())
 }
 
+/// A sha for `git show`: hex only, so it can never read as an option.
+pub fn is_safe_sha(sha: &str) -> bool {
+    (4..=64).contains(&sha.len()) && sha.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// A branch/tag name taken from the reference lists. Refuses anything
+/// git could read as an option or that has control characters.
+pub fn is_safe_ref(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.chars().any(|c| c.is_control() || c == ' ')
+}
+
+fn run_git_text(root: &Path, args: &[&str], what: &str) -> Result<String, String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .map_err(|e| format!("Could not run git: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() {
+        Ok(stdout.into_owned())
+    } else {
+        Err(format!("{what} failed:\n{}", clip_stderr(&stderr)))
+    }
+}
+
+/// `git log --follow` rows for one file, same shape as git_log_lines.
+/// `rel_path` is the active file relative to the repo root.
+pub fn git_log_lines_for_path(
+    root: &Path,
+    rel_path: &Path,
+) -> Result<Vec<(String, String)>, String> {
+    let rel = rel_path.to_string_lossy();
+    let text = run_git_text(
+        root,
+        &[
+            "log",
+            "--follow",
+            "--pretty=format:%H%x1f%h%x1f%s%x1f%an%x1f%ar",
+            "-n",
+            "200",
+            "--",
+            &rel,
+        ],
+        "git log",
+    )?;
+    Ok(text.lines().filter_map(parse_git_log_line).collect())
+}
+
+/// `git show --format=fuller <sha> -- <path>`: one commit's change to
+/// one file, clipped for a scratch editor.
+pub fn git_show_file(root: &Path, sha: &str, rel_path: &Path) -> Result<String, String> {
+    if !is_safe_sha(sha) {
+        return Err("Not a commit id.".into());
+    }
+    let rel = rel_path.to_string_lossy();
+    run_git_text(
+        root,
+        &["show", "--format=fuller", sha, "--", &rel],
+        "git show",
+    )
+    .map(|t| clip_show_output(&t))
+}
+
+/// `git diff <ref> --`: what changed in tracked files between a branch
+/// or tag and the working tree. The name must come from the reference
+/// lists and is refused if it could read as an option.
+pub fn git_diff_ref(root: &Path, reference: &str) -> Result<String, String> {
+    if !is_safe_ref(reference) {
+        return Err("Not a usable reference name.".into());
+    }
+    run_git_text(root, &["diff", reference, "--"], "git diff").map(|t| {
+        if t.trim().is_empty() {
+            format!("No differences between {reference} and the working tree.")
+        } else {
+            clip_show_output(&t)
+        }
+    })
+}
+
 fn parse_git_log_line(line: &str) -> Option<(String, String)> {
     let mut fields = line.split('\u{1f}');
     let full = fields.next()?;
@@ -973,6 +1057,49 @@ author-time 1750000001\n\
         assert!(status.success());
         let message = stash_push(dir.path(), false).unwrap();
         assert!(message.contains("No local changes"), "unexpected: {message}");
+    }
+
+    #[test]
+    fn ref_and_sha_validation_refuses_option_shapes() {
+        assert!(is_safe_sha("deadbeef"));
+        assert!(!is_safe_sha("--output=x"));
+        assert!(!is_safe_sha("abc"));
+        assert!(is_safe_ref("feature/x"));
+        assert!(!is_safe_ref("--output=/tmp/x"));
+        assert!(!is_safe_ref("a b"));
+        assert!(!is_safe_ref(""));
+        assert!(git_diff_ref(Path::new("."), "--output=/tmp/x").is_err());
+    }
+
+    #[test]
+    fn file_history_and_ref_diff_real_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = |args: &[&str]| {
+            let s = std::process::Command::new("git")
+                .arg("-C").arg(dir.path()).args(args).output().unwrap();
+            assert!(s.status.success(), "{args:?}");
+        };
+        g(&["init", "-q"]);
+        g(&["config", "user.email", "t@example.com"]);
+        g(&["config", "user.name", "T"]);
+        std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "x\n").unwrap();
+        g(&["add", "."]);
+        g(&["commit", "-q", "-m", "first"]);
+        std::fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+        g(&["commit", "-q", "-am", "change a"]);
+        let rows = git_log_lines_for_path(dir.path(), Path::new("b.txt")).unwrap();
+        assert_eq!(rows.len(), 1);
+        let rows = git_log_lines_for_path(dir.path(), Path::new("a.txt")).unwrap();
+        assert_eq!(rows.len(), 2);
+        let text = git_show_file(dir.path(), &rows[0].0, Path::new("a.txt")).unwrap();
+        assert!(text.contains("+two") && !text.contains("b.txt"));
+        assert!(git_show_file(dir.path(), "--help", Path::new("a.txt")).is_err());
+        g(&["branch", "base", "HEAD~1"]);
+        let d = git_diff_ref(dir.path(), "base").unwrap();
+        assert!(d.contains("+two"));
+        let same = git_diff_ref(dir.path(), "HEAD").unwrap();
+        assert!(same.starts_with("No differences"));
     }
 
     #[test]

@@ -543,6 +543,12 @@ impl PaletteData {
             PaletteKind::GitLog => {
                 self.get_git_log();
             }
+            PaletteKind::GitFileLog => {
+                self.get_git_file_log();
+            }
+            PaletteKind::GitCompare => {
+                self.get_git_compare();
+            }
             PaletteKind::TerminalProfile => self.get_terminal_profiles(),
         }
     }
@@ -1564,6 +1570,57 @@ impl PaletteData {
         self.items.set(items);
     }
 
+    /// Commits that touched the active file (`git log --follow`).
+    /// Empty when there is no folder or the active editor is not a
+    /// file inside it.
+    fn get_git_file_log(&self) {
+        let rows = (|| {
+            let root = self.workspace.path.as_ref()?;
+            let editor = self.main_split.active_editor.get_untracked()?;
+            let path = editor.doc().content.get_untracked().path().cloned()?;
+            let rel = path.strip_prefix(root).ok()?.to_path_buf();
+            let entries =
+                crate::worktree::git_log_lines_for_path(root, &rel).ok()?;
+            Some((rel, entries))
+        })();
+        let items: im::Vector<PaletteItem> = rows
+            .map(|(rel, entries)| {
+                entries
+                    .into_iter()
+                    .map(|(sha, display)| PaletteItem {
+                        content: PaletteItemContent::GitFileLogEntry {
+                            sha,
+                            path: rel.clone(),
+                        },
+                        filter_text: display,
+                        score: 0,
+                        indices: Vec::new(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.items.set(items);
+    }
+
+    /// Branches and tags to compare the working tree against.
+    fn get_git_compare(&self) {
+        let branches = self.source_control.branches.get_untracked();
+        let tags = self.source_control.tags.get_untracked();
+        let items: im::Vector<PaletteItem> = branches
+            .into_iter()
+            .chain(tags.into_iter())
+            .map(|name| name.to_owned())
+            .filter(|name| crate::worktree::is_safe_ref(name))
+            .map(|name| PaletteItem {
+                content: PaletteItemContent::GitCompareRef { name: name.clone() },
+                filter_text: name,
+                score: 0,
+                indices: Vec::new(),
+            })
+            .collect();
+        self.items.set(items);
+    }
+
     fn get_scm_references(&self) {
         let branches = self.source_control.branches.get_untracked();
         let tags = self.source_control.tags.get_untracked();
@@ -1933,6 +1990,29 @@ impl PaletteData {
                         data: Some(serde_json::json!(sha.to_owned())),
                     });
                 }
+                PaletteItemContent::GitFileLogEntry { sha, path } => {
+                    self.common
+                        .lapce_command
+                        .send(crate::command::LapceCommand {
+                            kind: CommandKind::Workbench(
+                                crate::command::LapceWorkbenchCommand::ShowGitFileCommit,
+                            ),
+                            data: Some(serde_json::json!({
+                                "sha": sha,
+                                "path": path.to_string_lossy(),
+                            })),
+                        });
+                }
+                PaletteItemContent::GitCompareRef { name } => {
+                    self.common
+                        .lapce_command
+                        .send(crate::command::LapceCommand {
+                            kind: CommandKind::Workbench(
+                                crate::command::LapceWorkbenchCommand::ShowGitRefDiff,
+                            ),
+                            data: Some(serde_json::json!(name.to_owned())),
+                        });
+                }
                 PaletteItemContent::SCMReference { name } => {
                     self.common
                         .lapce_command
@@ -2097,6 +2177,8 @@ impl PaletteData {
                     }),
                 PaletteItemContent::SCMReference { .. } => {}
                 PaletteItemContent::GitLogEntry { .. } => {}
+                PaletteItemContent::GitFileLogEntry { .. } => {}
+                PaletteItemContent::GitCompareRef { .. } => {}
                 PaletteItemContent::SCMCreateBranch { .. } => {}
                 PaletteItemContent::TerminalProfile { .. } => {}
                 PaletteItemContent::KeymapPreset { .. } => {}

@@ -112,6 +112,13 @@ pub enum PaletteItemContent {
     GitLogEntry {
         sha: String,
     },
+    GitFileLogEntry {
+        sha: String,
+        path: std::path::PathBuf,
+    },
+    GitCompareRef {
+        name: String,
+    },
     SCMReference {
         name: String,
     },

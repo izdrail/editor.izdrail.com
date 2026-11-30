@@ -1409,6 +1409,12 @@ impl WindowTabData {
             PaletteGitLog => {
                 self.palette.run(PaletteKind::GitLog);
             }
+            PaletteGitFileLog => {
+                self.palette.run(PaletteKind::GitFileLog);
+            }
+            PaletteGitCompare => {
+                self.palette.run(PaletteKind::GitCompare);
+            }
             ChangeColorTheme => {
                 self.palette.run(PaletteKind::ColorTheme);
             }
@@ -1595,6 +1601,35 @@ impl WindowTabData {
                     }
                 }
                 None => error!("No commit provided"),
+            },
+            ShowGitFileCommit => {
+                let parsed = data.as_ref().and_then(|d| {
+                    Some((
+                        d.get("sha")?.as_str()?.to_string(),
+                        std::path::PathBuf::from(d.get("path")?.as_str()?),
+                    ))
+                });
+                match parsed {
+                    Some((sha, rel)) => {
+                        if let Some(root) = self.workspace.path.clone() {
+                            self.open_git_text("Git History", move || {
+                                crate::worktree::git_show_file(&root, &sha, &rel)
+                            });
+                        }
+                    }
+                    None => error!("No file commit provided"),
+                }
+            }
+            ShowGitRefDiff => match data.as_ref().and_then(|d| d.as_str()) {
+                Some(name) => {
+                    let name = name.to_string();
+                    if let Some(root) = self.workspace.path.clone() {
+                        self.open_git_text("Git Compare", move || {
+                            crate::worktree::git_diff_ref(&root, &name)
+                        });
+                    }
+                }
+                None => error!("No reference provided"),
             },
             CheckoutReference => match data {
                 Some(reference) => {
@@ -3881,6 +3916,18 @@ impl WindowTabData {
             );
             return;
         };
+        self.open_git_text("Git History", move || {
+            crate::worktree::git_show(&root, &sha)
+        });
+    }
+
+    /// Run a git read on a worker thread and show its text in a
+    /// read-only diff scratch editor. Errors become a message.
+    fn open_git_text(
+        &self,
+        title: &'static str,
+        work: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
         let messages = self.messages;
         let main_split = self.main_split.clone();
         let send = create_ext_action(
@@ -3921,7 +3968,7 @@ impl WindowTabData {
                 Err(m) => {
                     push_unique_message(
                         &messages,
-                        "Git History",
+                        title,
                         &ShowMessageParams {
                             typ: lsp_types::MessageType::ERROR,
                             message: m,
@@ -3931,7 +3978,7 @@ impl WindowTabData {
             },
         );
         std::thread::spawn(move || {
-            send(crate::worktree::git_show(&root, &sha));
+            send(work());
         });
     }
 
