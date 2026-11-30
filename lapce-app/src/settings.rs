@@ -403,6 +403,32 @@ fn settings_search_row(
     }
 }
 
+/// Section highlighted in the switcher for a viewport. The probe line sits
+/// 30px below the viewport top; a short trailing section (Languages is
+/// header-only) can never scroll its header above that line, so a viewport
+/// bottom at the end of the content counts as the last section.
+fn current_section(
+    offsets: &[(String, f64)],
+    viewport_top: f64,
+    viewport_bottom: f64,
+    total: f64,
+) -> String {
+    if total > viewport_bottom - viewport_top
+        && viewport_bottom >= total - 1.0
+    {
+        if let Some((kind, _)) = offsets.last() {
+            return kind.clone();
+        }
+    }
+    let y = viewport_top + 30.0;
+    offsets
+        .iter()
+        .rev()
+        .find(|(_, top)| *top <= y)
+        .map(|(kind, _)| kind.clone())
+        .unwrap_or_else(|| "Core".into())
+}
+
 /// Keep headers only when their section contains a matching row. Matching a
 /// section title reveals that section, not unrelated empty headings.
 fn settings_search_indices(rows: &[(bool, String)], pattern: &str) -> Vec<usize> {
@@ -449,6 +475,42 @@ mod settings_search_tests {
     }
 }
 
+#[cfg(test)]
+mod current_section_tests {
+    use super::current_section;
+
+    fn offsets() -> Vec<(String, f64)> {
+        [("Core", 0.0), ("Editor", 300.0), ("Languages", 900.0)]
+            .into_iter()
+            .map(|(kind, y)| (kind.to_string(), y))
+            .collect()
+    }
+
+    #[test]
+    fn probe_line_picks_the_section_above_it() {
+        assert_eq!(current_section(&offsets(), 0.0, 800.0, 950.0), "Core");
+        assert_eq!(current_section(&offsets(), 320.0, 940.0, 950.0), "Editor");
+    }
+
+    #[test]
+    fn bottom_edge_reaches_a_short_trailing_section() {
+        // Languages is header-only and 50px tall: the viewport can never put
+        // its header above the probe line, but at the end of the content the
+        // last section is current.
+        assert_eq!(current_section(&offsets(), 150.0, 950.0, 950.0), "Languages");
+    }
+
+    #[test]
+    fn page_shorter_than_the_viewport_uses_the_probe_line() {
+        assert_eq!(current_section(&offsets(), 0.0, 1200.0, 950.0), "Core");
+    }
+
+    #[test]
+    fn empty_offsets_fall_back_to_core() {
+        assert_eq!(current_section(&[], 0.0, 800.0, 0.0), "Core");
+    }
+}
+
 pub fn settings_view(
     installed_plugins: RwSignal<IndexMap<VoltID, InstalledVoltData>>,
     editors: Editors,
@@ -488,10 +550,11 @@ pub fn settings_view(
 
     let ensure_visible = create_rw_signal(Rect::ZERO);
     let settings_content_size = create_rw_signal(Size::ZERO);
-    let scroll_pos = create_rw_signal(Point::ZERO);
+    let viewport_rect = create_rw_signal(Rect::ZERO);
 
     // Derive section offsets from row heights, not child-local rect origins.
     // Header positions must be tracked reactively as earlier rows reflow.
+    // The second element is the total content height.
     let section_offsets = create_memo(move |_| {
         let mut y = 0.0;
         let mut offsets = Vec::new();
@@ -499,14 +562,12 @@ pub fn settings_view(
             if item.header { offsets.push((item.kind.clone(), y)); }
             y += item.size.get().height;
         }
-        offsets
+        (offsets, y)
     });
     let current_kind = create_memo(move |_| {
-        let y = scroll_pos.get().y + 30.0;
-        section_offsets.get().iter().rev()
-            .find(|(_, top)| *top <= y)
-            .map(|(kind, _)| kind.clone())
-            .unwrap_or_else(|| "Core".into())
+        let viewport = viewport_rect.get();
+        let (offsets, total) = section_offsets.get();
+        current_section(&offsets, viewport.y0, viewport.y1, total)
     });
 
     let available_width = create_rw_signal(1000.0_f64);
@@ -662,7 +723,7 @@ pub fn settings_view(
                 .scroll_to(move || {
                     let target = settings_section.get().or_else(|| reflow_anchor.get())?;
                     let target = ai_settings_section(&target);
-                    section_offsets.get().iter().find(|(kind, _)| kind.as_str() == target)
+                    section_offsets.get().0.iter().find(|(kind, _)| kind.as_str() == target)
                         .map(|(_, y)| Point::new(0.0, *y))
                 })
                 .on_resize(move |rect| {
@@ -677,7 +738,7 @@ pub fn settings_view(
                     settings_content_size.set(rect.size());
                 })
                 .on_scroll(move |rect| {
-                    scroll_pos.set(rect.origin());
+                    viewport_rect.set(rect);
                 })
                 .ensure_visible(move || ensure_visible.get())
 
