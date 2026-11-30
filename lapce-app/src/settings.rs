@@ -388,6 +388,21 @@ fn ai_settings_section(kind: &str) -> &str {
     }
 }
 
+/// One searchable row per settings item. A section header matches on its
+/// name AND its keywords, so "php" finds the Languages section; a plain
+/// setting keeps its own filter text only.
+fn settings_search_row(
+    header: bool,
+    kind: &str,
+    filter_text: &str,
+) -> (bool, String) {
+    if header {
+        (true, format!("{kind} {filter_text}"))
+    } else {
+        (false, filter_text.to_string())
+    }
+}
+
 /// Keep headers only when their section contains a matching row. Matching a
 /// section title reveals that section, not unrelated empty headings.
 fn settings_search_indices(rows: &[(bool, String)], pattern: &str) -> Vec<usize> {
@@ -415,12 +430,23 @@ fn settings_search_indices(rows: &[(bool, String)], pattern: &str) -> Vec<usize>
 
 #[cfg(test)]
 mod settings_search_tests {
-    use super::settings_search_indices;
+    use super::{settings_search_indices, settings_search_row};
     fn rows() -> Vec<(bool,String)> { [(true,"Editor"),(false,"pairing bracket"),(false,"font size"),(true,"AI"),(false,"model endpoint"),(true,"Empty plugin")].into_iter().map(|(h,t)|(h,t.into())).collect() }
     #[test] fn unmatched_search_has_no_orphan_headers() { assert!(settings_search_indices(&rows(),"unknown setting").is_empty()); }
     #[test] fn matching_rows_keep_only_their_own_header() { assert_eq!(settings_search_indices(&rows(),"FONT"),vec![0,2]); assert_eq!(settings_search_indices(&rows(),"endpoint"),vec![3,4]); }
     #[test] fn section_search_reveals_its_settings() { assert_eq!(settings_search_indices(&rows()," editor "),vec![0,1,2]); assert!(settings_search_indices(&rows(),"Empty plugin").is_empty()); }
     #[test] fn empty_search_preserves_order_and_whitespace_is_empty() { assert_eq!(settings_search_indices(&rows(),"  "),vec![0,1,2,3,4,5]); }
+    #[test] fn header_row_matches_section_keywords() {
+        // The Languages header carries "php"/"phpantom" only as keywords, so
+        // a keyword search must find the section and reveal its settings.
+        let rows = vec![
+            settings_search_row(true, "Languages", "languages php phpantom language server"),
+            settings_search_row(false, "Enable PHPantom language server", "enable phpantom language server"),
+        ];
+        assert_eq!(settings_search_indices(&rows, "php"), vec![0, 1]);
+        assert_eq!(settings_search_indices(&rows, "languages"), vec![0, 1]);
+        assert!(settings_search_indices(&rows, "terminal").is_empty());
+    }
 }
 
 pub fn settings_view(
@@ -449,7 +475,12 @@ pub fn settings_view(
         let plugin_items = settings_data.plugin_items.get();
         let mut items = items.get();
         items.extend(plugin_items);
-        let search_rows: Vec<_> = items.iter().map(|item| (item.header, if item.header { item.kind.clone() } else { item.filter_text.clone() })).collect();
+        let search_rows: Vec<_> = items
+            .iter()
+            .map(|item| {
+                settings_search_row(item.header, &item.kind, &item.filter_text)
+            })
+            .collect();
         let indices = settings_search_indices(&search_rows, &pattern);
         let filtered_items = indices.into_iter().map(|index| items[index].clone()).collect();
         filtered_items_signal.set(filtered_items);
