@@ -198,6 +198,22 @@ jobs:
           WGPU_BACKEND: vulkan
         run: python3 scripts/qa/chat-stream-hosted.py target/release/gravity target/chat-stream-acceptance
 
+      - name: Scripted /goal flow (non-blocking until two consecutive greens)
+        if: success() || failure()
+        continue-on-error: true
+        env:
+          LIBGL_ALWAYS_SOFTWARE: 1
+          WGPU_BACKEND: vulkan
+        run: python3 scripts/qa/goal-hosted.py target/release/gravity target/goal-acceptance
+
+      - name: Git file history and compare palette commands (non-blocking until two consecutive greens)
+        if: success() || failure()
+        continue-on-error: true
+        env:
+          LIBGL_ALWAYS_SOFTWARE: 1
+          WGPU_BACKEND: vulkan
+        run: python3 scripts/qa/git-history-hosted.py target/release/gravity target/git-history-acceptance
+
       - name: Upload GUI screenshots and logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -210,6 +226,12 @@ jobs:
             target/chat-stream-acceptance/*.png
             target/chat-stream-acceptance/*.log
             target/chat-stream-acceptance/result.txt
+            target/goal-acceptance/*.png
+            target/goal-acceptance/*.log
+            target/goal-acceptance/*.txt
+            target/git-history-acceptance/*.png
+            target/git-history-acceptance/*.log
+            target/git-history-acceptance/*.txt
           if-no-files-found: warn
           retention-days: 14
 

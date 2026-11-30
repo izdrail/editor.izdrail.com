@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Synthetic /goal flow against the scripted Act fixture. PNG inspection stays mandatory.
+
+Round 1 proposes a wrong edit, so verify fails; round 2 gets the quoted failure
+and proposes the right one. The owner clicks (Apply, save, Run verify) stand in
+for the human, exactly as the product requires.
+"""
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from qa_gui import Gui
+
+BROKEN = 'state: broken\n'
+CHECK = "grep -q 'state: fixed' example.txt\n"
+gui = Gui(sys.argv[1], sys.argv[2], ':97', 18763,
+          {'example.txt': BROKEN, 'check.sh': CHECK},
+          fixture_args=['--act', '--delay', '1'])
+target = gui.project / 'example.txt'
+log = []
+
+def note(message):
+    log.append(message)
+    print(message, flush=True)
+
+try:
+    gui.start()
+    gui.open_file('example.txt')
+    gui.shot('file-open')
+    gui.palette('toggle ai chat')
+    initial = gui.shot('panel')
+    gui.click_word(initial, 'Approve')
+    time.sleep(1)
+    approved = gui.shot('reads-approved')
+    if 'approved for this window' not in gui.text(approved):
+        raise RuntimeError('Project reads were not approved')
+    placeholder = [w for w in gui.words(approved) if w['text'].lower().strip('.,:;') == 'anything' and int(w['top']) > 550]
+    if not placeholder:
+        raise RuntimeError('Composer placeholder not found')
+    w = max(placeholder, key=lambda r: int(r['top']))
+    gui.run('mousemove', str(int(w['left']) + 10), str(int(w['top']) + 6), 'click', '1')
+    gui.type('/goal set the state to fixed --verify "sh check.sh"')
+    gui.key('Return')
+
+    saved_round1 = False
+    saw_unsaved_refusal = False
+    saw_pending_refusal = False
+    deadline = time.monotonic() + 240
+    done = False
+    while time.monotonic() < deadline and not done:
+        time.sleep(3)
+        path = gui.shot('poll')
+        text = gui.text(path)
+        if 'goal done' in text or 'exited 0' in text:
+            done = True
+            break
+        if 'apply all hunks' in text:
+            # Proposal pending. Nothing may be on disk before Apply.
+            if target.read_text() not in (BROKEN, 'state: half-fixed\n'):
+                raise RuntimeError('Disk changed before Apply: ' + repr(target.read_text()))
+            if not saw_pending_refusal and 'verify:' in text:
+                gui.click_word(path, 'verify:')
+                time.sleep(1)
+                refusal = gui.shot('verify-while-pending')
+                if 'reject the pending' in gui.text(refusal):
+                    saw_pending_refusal = True
+                    note('PENDING_REFUSAL seen')
+                path = gui.shot('after-refusal')
+            gui.click_word(path, 'Apply')
+            time.sleep(2)
+            gui.shot('applied-unsaved')
+            if not saw_unsaved_refusal:
+                text = gui.text(gui.shot('applied-card'))
+                if 'verify:' in text:
+                    gui.click_word(gui.shot('click-verify-unsaved'), 'verify:')
+                    time.sleep(1)
+                    if 'save these files first' in gui.text(gui.shot('verify-while-unsaved')):
+                        saw_unsaved_refusal = True
+                        note('UNSAVED_REFUSAL seen')
+            if target.read_text() != BROKEN and not saved_round1 and 'half' in target.read_text():
+                raise RuntimeError('Apply wrote the file before the owner saved it')
+            # Focus the editor area and save.
+            g = gui.geometry()
+            gui.run('mousemove', str(int(g['X']) + 400), str(int(g['Y']) + 300), 'click', '1')
+            gui.key('ctrl+s')
+            time.sleep(2)
+            gui.shot('saved')
+            continue
+        if 'verify:' in text:
+            gui.click_word(path, 'verify:')
+            note('Run verify clicked, disk=' + repr(target.read_text()))
+            time.sleep(4)
+    final = gui.shot('final')
+    if not done and 'goal done' not in gui.text(final):
+        raise RuntimeError('Goal did not finish within the deadline')
+    if target.read_text() != 'state: fixed\n':
+        raise RuntimeError('Final file content wrong: ' + repr(target.read_text()))
+    if not (saw_pending_refusal and saw_unsaved_refusal):
+        raise RuntimeError(f'Refusals not observed: pending={saw_pending_refusal} unsaved={saw_unsaved_refusal}')
+    (gui.out / 'result.txt').write_text('Scripted two-round /goal: pending and unsaved verify refusals, owner Apply and save, failed verify then passing verify, final file state checked on disk. Pixels need inspection.\n')
+finally:
+    (gui.out / 'goal-log.txt').write_text('\n'.join(log) + '\n')
+    gui.stop()

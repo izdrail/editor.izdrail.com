@@ -15,3 +15,14 @@ The GUI launch explicitly requests a fresh window and preserves profile startup 
 After proving new-file insertion, the synthetic file is removed and the same query refreshed again. Review the no-match and subsequent Tab images to verify the deleted cached suggestion is not inserted and Tab safely moves to mode.
 
 Ten synthetic similarly named files exercise the eight-row suggestion cap. Captures show PageDown selecting row six, End selecting row eight, Home returning to row one and Tab inserting that row. The footer must count offered rows, not all ten matching files.
+
+## Goal and git-history GUI checks (non-blocking at first)
+
+Two more scripts run in the release job after the chat capture, with `continue-on-error` until each has passed twice in a row:
+
+- `scripts/qa/goal-hosted.py` drives `/goal ... --verify "sh check.sh"` against `ai_fixture_server.py --act`, a scripted Act endpoint (no model): read_file, then a wrong exact edit in round 1 and the right one once the prompt carries the quoted verify failure. The script plays the owner: it checks verify is refused while the proposal is pending and while the applied file is unsaved, clicks Apply, saves with ctrl+s, clicks Run verify, sees the first verify fail, repeats for round 2 and ends on "Goal done". It asserts the file on disk is unchanged before Apply and exactly `state: fixed` at the end.
+- `scripts/qa/git-history-hosted.py` builds a two-commit repo, runs **Git: File History** and **Git: Compare With Branch or Tag** from the command palette, and checks the list rows, the opened commit and diff views, and that the file is unchanged.
+
+Shared helpers are in `scripts/qa/qa_gui.py`. Artifacts: `goal-acceptance` and `git-history-acceptance` folders in the GUI artifact. As everywhere here, OCR passing is not visual acceptance.
+
+Not covered by a GUI check (unit-tested only): the ACP permission approval card (needs a fake ACP agent), /compact, /fork, @rules, /context, /grill-me, extra project roots.

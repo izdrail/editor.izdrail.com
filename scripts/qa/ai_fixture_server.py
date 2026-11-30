@@ -7,6 +7,26 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
+def act_reply(request):
+    """Scripted Act/goal conversation for example.txt, no model involved.
+
+    No tool result yet: ask to read example.txt. After the tool result: a
+    deliberately wrong exact edit in round 1, the right one when the prompt
+    carries the quoted verify failure of an earlier round.
+    """
+    messages = request.get('messages', [])
+    if not any(m.get('role') == 'tool' for m in messages):
+        call = {'id': 'fixture-read', 'type': 'function',
+                'function': {'name': 'read_file', 'arguments': json.dumps({'path': 'example.txt'})}}
+        return {'choices': [{'finish_reason': 'tool_calls', 'message': {'content': None, 'tool_calls': [call]}}]}
+    prompt = ' '.join(str(m.get('content', '')) for m in messages if m.get('role') == 'user')
+    if '<verify_output>' in prompt:
+        change = {'path': 'example.txt', 'old_text': 'state: half-fixed', 'new_text': 'state: fixed'}
+    else:
+        change = {'path': 'example.txt', 'old_text': 'state: broken', 'new_text': 'state: half-fixed'}
+    return {'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps({'changes': [change]})}}]}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -42,6 +62,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
         elif self.path == '/api/generate':
             self.reply(404, {'error': 'Inline fixture is disabled; start with --inline'})
+        elif self.server.act and request.get('tools'):
+            self.reply(200, act_reply(request))
         elif self.server.chat_stream and request.get('stream') is True:
             self.send_response(200)
             self.send_header('Content-Type', 'text/event-stream')
@@ -85,6 +107,7 @@ def main():
     parser.add_argument('--inline', action='store_true', help='Enable canned Ollama /api/generate fixture')
     parser.add_argument('--chat-stream', action='store_true', help='Enable synthetic OpenAI chat SSE')
     parser.add_argument('--token-delay', type=float, default=2, help='Seconds between synthetic chat deltas')
+    parser.add_argument('--act', action='store_true', help='Scripted Act tool-call and exact-edit answers for example.txt')
     parser.add_argument('--long-code', action='store_true', help='Large synthetic scroll fixture, requires --chat-stream')
     parser.add_argument('--advance-file', help='Synthetic chat: hold final tail until this file exists, bounded90s')
     args = parser.parse_args()
@@ -96,6 +119,7 @@ def main():
     server.status, server.delay, server.inline = args.status, args.delay, args.inline
     server.chat_stream, server.token_delay = args.chat_stream, args.token_delay
     server.long_code = args.long_code
+    server.act = args.act
     server.advance_file = args.advance_file
     print(f'Fixture listening on http://127.0.0.1:{args.port} status={args.status}', flush=True)
     server.serve_forever()
