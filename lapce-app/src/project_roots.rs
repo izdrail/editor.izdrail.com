@@ -51,7 +51,9 @@ impl ProjectRoots {
     pub fn parse(primary: &Path, text: &str) -> (Self, Vec<String>) {
         let mut notes = Vec::new();
         let mut out = ProjectRoots::default();
-        let value: toml::Value = match text.parse() {
+        // from_str parses a whole document; str::parse::<Value> would
+        // parse a single value and reject the [[root]] header.
+        let value: toml::Value = match toml::from_str(text) {
             Ok(v) => v,
             Err(e) => {
                 notes.push(format!("Project roots file ignored: {e}"));
