@@ -539,6 +539,40 @@ mod completion_word_start_tests {
     }
 
     #[test]
+    fn snippet_tail_replaces_only_the_typed_prefix() {
+        use lapce_core::{
+            buffer::rope_text::RopeText, editor::EditType, selection::Selection,
+        };
+        // The no-textEdit snippet tail in apply_completion_item_to_view
+        // replaces completion_word_start..next_code_boundary. With
+        // `ma| foo` the range is only `ma`: the text after the cursor is
+        // untouched (the end must not swallow the next token).
+        let mut buffer = Buffer::new("ma foo");
+        let offset = 2;
+        let start = completion_word_start(&buffer, php(), offset);
+        let end = buffer.next_code_boundary(offset);
+        assert_eq!((start, end), (0, 2));
+        buffer.edit(&[(&Selection::region(start, end), "make()")], EditType::Other);
+        assert_eq!(buffer.to_string(), "make() foo");
+    }
+
+    #[test]
+    fn snippet_tail_after_a_member_operator_inserts_in_place() {
+        use lapce_core::{
+            buffer::rope_text::RopeText, editor::EditType, selection::Selection,
+        };
+        // `Mail::|` with nothing typed after the operator: the replace range
+        // is empty, the receiver stays put, the member lands after it.
+        let mut buffer = Buffer::new("Mail:: bar");
+        let offset = 6;
+        let start = completion_word_start(&buffer, php(), offset);
+        let end = buffer.next_code_boundary(offset);
+        assert_eq!((start, end), (6, 6));
+        buffer.edit(&[(&Selection::region(start, end), "make()")], EditType::Other);
+        assert_eq!(buffer.to_string(), "Mail::make() bar");
+    }
+
+    #[test]
     fn blade_name_ranges_follow_case_insensitive_language_routing() {
         for name in ["view.blade.php", "VIEW.BLADE.PHP", "view.Blade.Php"] {
             for (text, expected) in [("<x-forms.in", 3), ("<div wire-ta", 5)] {

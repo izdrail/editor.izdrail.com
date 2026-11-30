@@ -750,7 +750,9 @@ fn merge_key(row: &ScoredCompletionItem) -> (MergeKind, String) {
         // PHPantom sends the defining class in data.c and the member in
         // data.m; a native row carries `Class::member` as the qualified
         // name in its detail. Qualify when either side names its class,
-        // or `A::make` would merge with `B::make`.
+        // or `A::make` would merge with `B::make`. When one side has no
+        // class info the keys diverge and the native row is KEPT: a
+        // possible duplicate row is safe, a wrong drop is not.
         let data = item.data.as_ref();
         let class = data
             .and_then(|data| data.get("c"))
@@ -2088,6 +2090,17 @@ mod native_lsp_merge_tests {
     fn native_items_are_unchanged_without_any_server_items() {
         let out = dedupe_native_lsp(vec![native_method("make"), native_class("App\\User", "User", true)]);
         assert_eq!(out.len(), 2);
+    }
+    #[test]
+    fn native_method_without_class_info_keeps_both_rows() {
+        // A native method whose detail has no `Class::` keys member-only,
+        // so a class-qualified server row never matches or drops it.
+        let out = dedupe_native_lsp(vec![
+            native_method("make"),
+            lsp_method_in("App\\B", "make"),
+        ]);
+        assert_eq!(count(&out, CompletionSource::Native), 1);
+        assert_eq!(count(&out, CompletionSource::Lsp), 1);
     }
     #[test]
     fn a_method_of_another_class_does_not_drop_the_native_method() {

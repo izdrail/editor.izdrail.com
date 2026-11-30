@@ -1849,11 +1849,14 @@ impl Doc {
                 })
                 .unwrap_or_default()
         });
-        // A native diagnostic yields only to a server diagnostic it overlaps,
-        // or to one on the same line with the same message. An unrelated server
-        // diagnostic on the same line no longer hides it.
-        let fold = |m: &str| m.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-        let server_ranges=diagnostics.iter().map(|d|(d.range,fold(&d.message))).collect::<Vec<_>>();
+        // A native diagnostic yields only to a server diagnostic it really
+        // overlaps, or to one on the same line with the same message
+        // (diagnostic_merge::native_yields). An unrelated server diagnostic
+        // on the same line no longer hides it.
+        let server_diags = diagnostics
+            .iter()
+            .map(|d| (d.range, d.message.clone()))
+            .collect::<Vec<_>>();
         self.buffer.with_untracked(|buffer| {
             for notice in native {
                 let range = lsp_types::Range::new(
@@ -1861,12 +1864,13 @@ impl Doc {
                     buffer.offset_to_position(notice.range.end),
                 );
                 // Any authoritative server diagnostic at the same range wins.
-                let native_message = fold(&notice.message);
-                if server_ranges.iter().any(|(r, message)| {
-                    (r.start <= range.end && range.start <= r.end)
-                        || (r.start.line <= range.end.line
-                            && range.start.line <= r.end.line
-                            && *message == native_message)
+                if server_diags.iter().any(|(r, message)| {
+                    crate::diagnostic_merge::native_yields(
+                        r,
+                        message,
+                        &range,
+                        &notice.message,
+                    )
                 }) {
                     continue;
                 }
