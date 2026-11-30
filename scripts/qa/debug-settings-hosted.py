@@ -94,11 +94,26 @@ def search_settings(term):
         search_point = (str(int(row['left'])+5), str(int(row['top'])+5))
 
 def open_settings():
-    key('key', 'F1')
-    time.sleep(0.5)
-    key('type', '--clearmodifiers', 'Open Settings')
-    key('key', 'Return')
-    time.sleep(2)
+    # The 05836c9 release run never opened the Settings tab here. Typing right
+    # after F1 can be dropped on a loaded runner, so wait for the palette,
+    # type with a delay and retry once if no Settings tab shows up.
+    for attempt in range(2):
+        key('key', 'F1')
+        time.sleep(1.5)
+        key('type', '--clearmodifiers', '--delay', '40', 'Open Settings')
+        time.sleep(1)
+        key('key', 'Return')
+        time.sleep(3)
+        shot_path = shot('debug-settings-open-attempt-%d' % attempt)
+        crop = Image.open(shot_path).convert('RGB').crop((220, 35, 465, 75))  # first tab only: the palette list starts further right
+        crop_path = out / ('debug-settings-open-attempt-%d-ocr.png' % attempt)
+        ImageOps.invert(crop).resize((980, 160)).save(crop_path)
+        seen = subprocess.run(['tesseract', str(crop_path), 'stdout', '--psm', '6'], capture_output=True, text=True, timeout=20).stdout.lower()
+        if 'settings' in seen:
+            return
+        key('key', 'Escape')
+        time.sleep(1)
+    # Fall through: the caller's own checks fail with their usual message.
 
 def edit_port(value):
     rows = words('debug-settings-port-before-edit')

@@ -138,7 +138,9 @@ class Gui:
         g = self.geometry()
         x, w = int(g['X']), int(g['WIDTH'])
         left = max(0, x + w - 380) if region == 'panel' else max(0, x)
-        top = 50
+        # The command palette overlay sits at the very top of the window, so
+        # whole-window OCR starts at y=0. The chat strip can skip the title bar.
+        top = 50 if region == 'panel' else 0
         rows = []
         for psm in (6, 11):
             rows += self._tsv(image, left, top, psm)
