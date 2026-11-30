@@ -417,7 +417,8 @@ fn detect_laravel(root: Option<&Path>) -> (bool, Option<PathBuf>) {
 /// single files (rust-analyzer, gopls, the npm-managed servers, ...) are
 /// deliberately not listed.
 fn workspace_dependent(server: &registry::Server) -> bool {
-    server.command == "phpactor" && server.packages.is_empty()
+    (server.command == "phpactor" || server.command == registry::PHPANTOM_COMMAND)
+        && server.packages.is_empty()
 }
 
 pub enum Job {
@@ -547,7 +548,7 @@ impl Manager {
                                 message: lsp_types::ShowMessageParams {
                                     typ: lsp_types::MessageType::INFO,
                                     message: format!(
-                                        "{name}: open a folder to enable PHP language features; phpactor uses the opened folder as its project root and is not started for single files"
+                                        "{name}: open a folder to enable PHP language features; the PHP language server uses the opened folder as its project root and is not started for single files"
                                     ),
                                 },
                             });

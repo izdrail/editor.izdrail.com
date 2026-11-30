@@ -18,6 +18,12 @@ pub struct Server {
     pub requires_laravel: bool,
     pub initialization_options: Value,
     pub packages: Vec<String>,
+    /// Higher wins when several enabled servers claim a language. Ties fall
+    /// back to alphabetical order. The built-in PHPantom provider uses 100 so
+    /// that, while it is enabled, it is the single PHP provider; disabling it
+    /// hands PHP back to the next enabled server (provider policy, one
+    /// server per language).
+    pub priority: i32,
 }
 impl Default for Server {
     fn default() -> Self {
@@ -29,6 +35,7 @@ impl Default for Server {
             requires_laravel: false,
             initialization_options: serde_json::json!({}),
             packages: vec![],
+            priority: 0,
         }
     }
 }
@@ -134,6 +141,24 @@ impl Default for Registry {
                 initialization_options: serde_json::json!({
                     "phpEnvironment": "auto",
                     "pestGenerateDocBlocks": false,
+                }),
+                ..Server::default()
+            },
+        );
+        // PHPantom: the default PHP language server. Enabled by default and
+        // launched from a pinned, hash-verified managed download (never from
+        // PATH, never self-updating). `workspaceTrusted` is false so project
+        // tools (PHPStan, PHPCS, PHPMD, Mago, formatters) that execute code
+        // from the opened repository stay off until the user trusts it.
+        servers.insert(
+            "phpantom".into(),
+            Server {
+                languages: vec!["php".into(), "blade".into()],
+                command: PHPANTOM_COMMAND.into(),
+                enabled: true,
+                priority: 100,
+                initialization_options: serde_json::json!({
+                    "workspaceTrusted": false,
                 }),
                 ..Server::default()
             },
@@ -250,6 +275,115 @@ fn is_laravel_lsp_default(server: &Server) -> bool {
         && server.packages.is_empty()
         && server.args.is_empty()
 }
+/// Stock command that selects the managed PHPantom binary. It is a marker,
+/// not a PATH lookup: a user who wants their own build sets `command` to a
+/// path in language-servers.toml.
+pub const PHPANTOM_COMMAND: &str = "phpantom_lsp";
+/// Pinned PHPantom release (https://github.com/PHPantom-dev/phpantom_lsp,
+/// tag 1.0.0, commit 1a33211, MIT). Bump the version and every digest
+/// together, after checking the new release assets. `archive` is the SHA-256
+/// of the downloaded .tar.gz/.zip; `binary` is the SHA-256 of the extracted
+/// executable, which is re-checked on every launch.
+pub const PHPANTOM_VERSION: &str = "1.0.0";
+struct PhpantomAsset {
+    target: &'static str,
+    archive: &'static str,
+    binary: &'static str,
+}
+fn phpantom_asset() -> Option<PhpantomAsset> {
+    let (target, archive, binary) = match (std::env::consts::ARCH, std::env::consts::OS)
+    {
+        ("x86_64", "linux") => (
+            "x86_64-unknown-linux-gnu",
+            "1fffb616066988a3f5fd17cf012c5f79ce5b6c2dfaee62960839607299fc2906",
+            "c70c8331e761d5939b46d8d2566f1f3bbe53adc6c670dcb6e390abbae6e035eb",
+        ),
+        ("aarch64", "linux") => (
+            "aarch64-unknown-linux-gnu",
+            "a95fb1cea746992f2b8570e1b7f4f6a5fdf0a294ebe7a9e891252c2a835ff326",
+            "99e68915f13ddeeaec03c647d5f35190a27c8366d9c0dcad71b8e351df78d0d8",
+        ),
+        ("x86_64", "macos") => (
+            "x86_64-apple-darwin",
+            "c2557cb0fce25984ed2bd0517eb6563f9ae62adc9b0f7f343f07293265516d1c",
+            "22bbda0e1cb2c074ea4e8b24da7a2c583d250deb9c28c6ee41069080685e8442",
+        ),
+        ("aarch64", "macos") => (
+            "aarch64-apple-darwin",
+            "9c4739327f822f4f3bde4706b722850da2217cb754292ac2dbbfd93ada282543",
+            "f6b635e68adf2a96f4415d25759259dd87580eb55c8649dafc6c91415e060729",
+        ),
+        ("x86_64", "windows") => (
+            "x86_64-pc-windows-msvc",
+            "372b84576c4cf6de2f27a5b2194fb4323e6202e51c105b5cd55a28327ed58e92",
+            "32d364fcd7407b1407c0f6b60676f9ac41e563ddd3a58f174e3a688b242a8d8b",
+        ),
+        ("aarch64", "windows") => (
+            "aarch64-pc-windows-msvc",
+            "5f8b11e534a496d0fb2b860baa8d54eff282fb7b81ceceef4fa08971cf609c88",
+            "b5a8aadbf25a276da34e964b305aba7ab41229706a57d21b5d4b5356353ee502",
+        ),
+        _ => return None,
+    };
+    Some(PhpantomAsset { target, archive, binary })
+}
+fn phpantom_binary() -> Option<PathBuf> {
+    let extension = if cfg!(windows) { ".exe" } else { "" };
+    Some(
+        Directory::data_local_directory()?
+            .join("language-servers")
+            .join("phpantom")
+            .join(format!("phpantom_lsp-{PHPANTOM_VERSION}{extension}")),
+    )
+}
+/// The stock registry entry (command `phpantom_lsp`, no args or packages).
+/// Only this shape is served from the managed, hash-verified binary; any other
+/// command, such as a user override, is launched exactly as configured.
+fn is_phpantom_default(server: &Server) -> bool {
+    server.command == PHPANTOM_COMMAND
+        && server.packages.is_empty()
+        && server.args.is_empty()
+}
+/// Pull the single executable out of a release archive in memory. Entry
+/// paths are only matched by file name and never used to write anything, so
+/// a hostile archive cannot escape the install directory.
+fn extract_phpantom(archive: &[u8], windows: bool) -> Result<Vec<u8>> {
+    use std::io::Read;
+    const LIMIT: u64 = 128 * 1024 * 1024;
+    let wanted = if windows { "phpantom_lsp.exe" } else { "phpantom_lsp" };
+    let mut out = Vec::new();
+    if windows {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive))
+            .context("PHPantom archive is not a valid zip")?;
+        let mut file = zip
+            .by_name(wanted)
+            .context("PHPantom archive has no phpantom_lsp.exe")?;
+        file.by_ref().take(LIMIT + 1).read_to_end(&mut out)?;
+    } else {
+        let decoder = flate2::read::GzDecoder::new(archive);
+        let mut tar = tar::Archive::new(decoder);
+        let mut found = false;
+        for entry in tar.entries()? {
+            let mut entry = entry?;
+            let matches = entry.header().entry_type().is_file()
+                && entry
+                    .path()?
+                    .file_name()
+                    .is_some_and(|name| name == wanted);
+            if matches {
+                entry.by_ref().take(LIMIT + 1).read_to_end(&mut out)?;
+                found = true;
+                break;
+            }
+        }
+        ensure!(found, "PHPantom archive has no phpantom_lsp executable");
+    }
+    ensure!(
+        !out.is_empty() && out.len() as u64 <= LIMIT,
+        "PHPantom executable has an invalid size"
+    );
+    Ok(out)
+}
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes)
@@ -272,7 +406,28 @@ impl Registry {
         }
         let mut registry: Self = toml::from_str(&std::fs::read_to_string(path)?)?;
         registry.normalize_stock_args();
+        registry.seed_phpantom();
         Ok(registry)
+    }
+    /// An existing registry written before PHPantom was built in has no
+    /// `phpantom` entry. Add it, but respect the user's earlier choice: if
+    /// another PHP server is already enabled there, PHPantom is seeded
+    /// disabled so an upgrade never silently replaces the provider they set
+    /// up. A fresh registry (see `Default`) enables PHPantom.
+    fn seed_phpantom(&mut self) {
+        if self.servers.contains_key("phpantom") {
+            return;
+        }
+        let other_php_enabled = self.servers.values().any(|server| {
+            server.enabled
+                && !server.command.is_empty()
+                && (self.phpactor_opt_in || server.command != "phpactor")
+                && server.languages.iter().any(|lang| lang == "php")
+        });
+        if let Some(mut seeded) = Self::default().servers.remove("phpantom") {
+            seeded.enabled = !other_php_enabled;
+            self.servers.insert("phpantom".into(), seeded);
+        }
     }
     /// A config entry for the stock command-managed phpactor can omit `args`
     /// (the struct-level serde default fills `Vec::new`), and a bare
@@ -303,7 +458,12 @@ impl Registry {
             return None;
         }
         let mut names = self.servers.keys().collect::<Vec<_>>();
-        names.sort();
+        names.sort_by(|a, b| {
+            self.servers[*b]
+                .priority
+                .cmp(&self.servers[*a].priority)
+                .then_with(|| a.cmp(b))
+        });
         names.into_iter().find_map(|name| {
             let server = &self.servers[name];
             (server.enabled
@@ -321,6 +481,13 @@ impl Registry {
     pub fn is_missing(&self, server: &Server) -> bool {
         if !server.packages.is_empty() || server.command.is_empty() {
             return false;
+        }
+        if is_phpantom_default(server) {
+            // Managed only: needs a build for this platform and either the
+            // verified binary already on disk or permission to download it.
+            return phpantom_asset().is_none()
+                || (!self.auto_install
+                    && !phpantom_binary().is_some_and(|p| p.is_file()));
         }
         if command_exists(&server.command) {
             return false;
@@ -381,6 +548,11 @@ impl Registry {
                 "Installed package lacks server executable"
             );
             binary
+        } else if is_phpantom_default(server) {
+            let binary = self.ensure_phpantom()?;
+            let mut command = Command::new(binary);
+            command.args(&server.args);
+            return Ok(command);
         } else if !command_exists(&server.command) && is_phpactor_default(server) {
             let phar = self.ensure_phpactor()?;
             let mut command = Command::new("php");
@@ -398,6 +570,72 @@ impl Registry {
         let mut command = Command::new(executable);
         command.args(&server.args);
         Ok(command)
+    }
+    /// Install the pinned PHPantom binary into the managed directory (once).
+    /// Order is fixed: download, check the archive SHA-256, extract in memory,
+    /// check the executable SHA-256, only then write and mark it executable.
+    /// A binary already on disk is re-hashed on every launch, so a damaged or
+    /// swapped file is replaced, never run. No other source is consulted and
+    /// PHPantom's own self-update is never invoked.
+    fn ensure_phpantom(&self) -> Result<PathBuf> {
+        let binary = phpantom_binary().context("No data directory")?;
+        let asset = phpantom_asset().context(
+            "No managed PHPantom build for this platform; set `command` of the phpantom entry in language-servers.toml to your own phpantom_lsp executable",
+        )?;
+        if binary.is_file()
+            && file_sha256(&binary).ok().as_deref() == Some(asset.binary)
+        {
+            return Ok(binary);
+        }
+        ensure!(
+            self.auto_install,
+            "PHPantom is not installed and auto-install is disabled"
+        );
+        let dir = binary.parent().context("Invalid PHPantom directory")?;
+        std::fs::create_dir_all(dir)?;
+        let extension = if cfg!(windows) { "zip" } else { "tar.gz" };
+        let url = format!(
+            "https://github.com/PHPantom-dev/phpantom_lsp/releases/download/{PHPANTOM_VERSION}/phpantom_lsp-{}.{extension}",
+            asset.target
+        );
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(300))
+            .user_agent("editor.izdrail.com")
+            .build()?;
+        let response = client.get(&url).send()?;
+        ensure!(
+            response.status().is_success(),
+            "PHPantom download failed: HTTP {}",
+            response.status()
+        );
+        let bytes = response.bytes()?;
+        ensure!(
+            bytes.len() < 64 * 1024 * 1024,
+            "PHPantom download too large"
+        );
+        ensure!(
+            sha256_hex(&bytes) == asset.archive,
+            "PHPantom download failed its SHA-256 check"
+        );
+        let executable = extract_phpantom(&bytes, cfg!(windows))?;
+        ensure!(
+            sha256_hex(&executable) == asset.binary,
+            "PHPantom executable failed its SHA-256 check"
+        );
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".phpantom-")
+            .tempfile_in(dir)?;
+        std::io::Write::write_all(&mut tmp, &executable)?;
+        tmp.persist(&binary)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                &binary,
+                std::fs::Permissions::from_mode(0o755),
+            )?;
+        }
+        Ok(binary)
     }
     /// Download the pinned phpactor.phar into the managed directory (once) and
     /// verify its SHA-256 before it is ever executed. A phar already on disk is
@@ -631,8 +869,9 @@ mod tests {
     fn phpactor_requires_explicit_opt_in_in_fresh_and_legacy_registries() {
         let fresh = Registry::default();
         assert!(!fresh.servers["php"].enabled);
-        assert!(fresh.server("php", true).is_none());
-        assert!(fresh.server("blade", false).is_none());
+        // phpactor stays opt-in: the fresh PHP provider is PHPantom, not it.
+        assert_eq!(fresh.server("php", true).unwrap().0, "phpantom");
+        assert_eq!(fresh.server("blade", false).unwrap().0, "phpantom");
         let legacy: Registry = toml::from_str(r#"
 [servers.php]
 languages = ["php", "blade"]
@@ -676,6 +915,122 @@ enabled = true
         if cfg!(unix) {
             assert!(!registry.is_missing(&sh));
         }
+    }
+    #[test]
+    fn phpantom_is_the_enabled_default_and_toggles_back_to_the_other_provider() {
+        let mut registry = Registry::default();
+        let phpantom = &registry.servers["phpantom"];
+        assert!(phpantom.enabled);
+        assert!(is_phpantom_default(phpantom));
+        assert_eq!(phpantom.initialization_options["workspaceTrusted"], false);
+        assert_eq!(registry.server("php", false).unwrap().0, "phpantom");
+        // Another enabled PHP server never outranks the default provider.
+        registry.servers.get_mut("intelephense").unwrap().enabled = true;
+        assert_eq!(registry.server("php", false).unwrap().0, "phpantom");
+        // Disabled: PHP is handed back to the next enabled provider.
+        registry.servers.get_mut("phpantom").unwrap().enabled = false;
+        assert_eq!(registry.server("php", false).unwrap().0, "intelephense");
+        // Nothing enabled: no server, no silent fallback.
+        registry.servers.get_mut("intelephense").unwrap().enabled = false;
+        assert!(registry.server("php", false).is_none());
+        // Other languages are untouched.
+        assert_eq!(registry.server("python", false).unwrap().0, "python");
+    }
+    #[test]
+    fn existing_registry_keeps_its_php_provider_when_phpantom_is_seeded() {
+        let mut legacy: Registry = toml::from_str(
+            r#"
+phpactor-opt-in = true
+[servers.php]
+languages = ["php"]
+command = "phpactor"
+args = ["language-server"]
+enabled = true
+"#,
+        )
+        .unwrap();
+        legacy.seed_phpantom();
+        assert!(!legacy.servers["phpantom"].enabled);
+        assert_eq!(legacy.server("php", false).unwrap().0, "php");
+        let mut none: Registry = toml::from_str(
+            r#"
+[servers.php]
+languages = ["php"]
+command = "phpactor"
+enabled = false
+"#,
+        )
+        .unwrap();
+        none.seed_phpantom();
+        assert!(none.servers["phpantom"].enabled);
+        // An entry the user already has is never overwritten.
+        let mut kept = Registry::default();
+        kept.servers.get_mut("phpantom").unwrap().enabled = false;
+        kept.seed_phpantom();
+        assert!(!kept.servers["phpantom"].enabled);
+    }
+    #[test]
+    fn phpantom_pins_cover_every_platform_and_overrides_are_not_managed() {
+        if let Some(asset) = phpantom_asset() {
+            assert_eq!(asset.archive.len(), 64);
+            assert_eq!(asset.binary.len(), 64);
+        }
+        let mut own = Registry::default().servers["phpantom"].clone();
+        own.command = "/opt/phpantom/phpantom_lsp".into();
+        assert!(!is_phpantom_default(&own));
+        let mut with_args = Registry::default().servers["phpantom"].clone();
+        with_args.args = vec!["--tcp".into()];
+        assert!(!is_phpantom_default(&with_args));
+        // Missing managed binary with auto-install off is reported, not run.
+        let offline = Registry {
+            auto_install: false,
+            ..Registry::default()
+        };
+        let stock = offline.servers["phpantom"].clone();
+        if phpantom_binary().is_some_and(|p| !p.is_file()) {
+            assert!(offline.is_missing(&stock));
+        }
+    }
+    #[test]
+    fn phpantom_extraction_rejects_bad_archives_and_ignores_paths() {
+        assert!(extract_phpantom(b"not an archive", false).is_err());
+        assert!(extract_phpantom(b"not an archive", true).is_err());
+        let mut tar_bytes = Vec::new();
+        {
+            let encoder = flate2::write::GzEncoder::new(
+                &mut tar_bytes,
+                flate2::Compression::fast(),
+            );
+            let mut builder = tar::Builder::new(encoder);
+            let body = b"#!/bin/sh\nexit 0\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "nested/dir/phpantom_lsp", &body[..])
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        assert_eq!(
+            extract_phpantom(&tar_bytes, false).unwrap(),
+            b"#!/bin/sh\nexit 0\n".to_vec()
+        );
+        // An archive without the executable is an error, not an empty file.
+        let mut other = Vec::new();
+        {
+            let encoder = flate2::write::GzEncoder::new(
+                &mut other,
+                flate2::Compression::fast(),
+            );
+            let mut builder = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(1);
+            header.set_cksum();
+            builder.append_data(&mut header, "README", &b"x"[..]).unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        assert!(extract_phpantom(&other, false).is_err());
     }
     #[test]
     fn stock_phpactor_entry_without_args_is_backfilled() {
