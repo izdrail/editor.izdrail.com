@@ -6049,8 +6049,11 @@ pub fn chat_panel(tab: Rc<WindowTabData>) -> impl View {
                 .flex_basis(160.0)
                 .flex_shrink(0.0)
         }),
-        pending_command_card(tab.clone()),
-        goal_card(tab.clone()),
+        // One slot, not two: the parent stack has gap(8.0), so a second
+        // always-present child (empty goal card) added 8px under the
+        // transcript and shifted the hosted scroll acceptance layout.
+        v_stack((pending_command_card(tab.clone()), goal_card(tab.clone())))
+            .style(|s| s.width_full().min_width(0.0)),
         container(crate::agent_review_ui::panel(tab.clone()))
             .style(move |s| s.width_full().min_width(0.0)
                 .apply_if(!conversation_review_visible(show_tools.get(), tools_review.get().is_some(), !tools_error.get().is_empty()), |s| s.hide())),
