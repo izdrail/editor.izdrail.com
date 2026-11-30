@@ -2010,7 +2010,7 @@ mod rev_snapshot_buffer_tests {
     const TEXT: &str = "<?php\r\nnamespace Ü;\r\n\r\n$x = Us";
 
     fn insert(buffer: &mut Buffer, at: usize, text: &str) {
-        buffer.edit(&[(&Selection::caret(at), text)], EditType::Other);
+        buffer.edit([(&Selection::caret(at), text)], EditType::Other);
     }
     /// Start of the blank line after the namespace: where a `use` edit would end.
     fn use_line_end(buffer: &Buffer) -> usize {
