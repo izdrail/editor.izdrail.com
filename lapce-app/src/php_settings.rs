@@ -57,7 +57,7 @@ pub(crate) fn takeover_label(status: &LspProviderStatus) -> Option<String> {
         Some(other) if other != status.name => {
             format!("PHP is served by {other} while PHPantom is off.")
         }
-        _ => "No PHP language server is enabled. PHP completion, go to definition and diagnostics are off. Turn PHPantom on to restore them.".to_string(),
+        _ => "No PHP language server is enabled. Language server features (such as go to definition and server diagnostics) are off. The editor's built-in PHP support still works. Turn PHPantom on to restore the server features.".to_string(),
     })
 }
 
@@ -204,7 +204,7 @@ pub fn php_settings_view(common: Rc<CommonData>) -> impl View {
             })
             .style(move |s| ai_button_style(s, config)),
         label(move || note.get()).style(wrap),
-        label(|| "Applies to every workspace and is saved in language-servers.toml. PHPantom is downloaded once from its official release and checked against a pinned SHA-256 before it runs. Project tools that execute code from a repository (PHPStan, PHPCS, formatters) stay off.".to_string())
+        label(|| "Applies to every workspace and is saved in language-servers.toml. PHPantom is downloaded once from its official release and checked against a pinned SHA-256 before it runs. PHPantom can run PHPStan, PHPCS and formatters found in a project's vendor/bin, which executes project code, so open only projects you trust. A change made here reaches other open windows after they restart.".to_string())
             .style(wrap),
     ))
     .style(|s| s.flex_col().gap(10.0).padding_vert(12.0).width_pct(100.0))

@@ -149,9 +149,10 @@ impl Default for Registry {
         );
         // PHPantom: the default PHP language server. Enabled by default and
         // launched from a pinned, hash-verified managed download (never from
-        // PATH, never self-updating). `workspaceTrusted` is false so project
-        // tools (PHPStan, PHPCS, PHPMD, Mago, formatters) that execute code
-        // from the opened repository stay off until the user trusts it.
+        // PATH, never self-updating). PHPantom 1.0.0 has no trust option: it
+        // can run project tools (PHPStan, PHPCS, PHPMD, Mago, formatters) found
+        // in the opened repository's vendor/bin, which executes project code.
+        // See docs/language-servers.md.
         servers.insert(
             "phpantom".into(),
             Server {
@@ -159,9 +160,7 @@ impl Default for Registry {
                 command: PHPANTOM_COMMAND.into(),
                 enabled: true,
                 priority: 100,
-                initialization_options: serde_json::json!({
-                    "workspaceTrusted": false,
-                }),
+                initialization_options: serde_json::json!({}),
                 ..Server::default()
             },
         );
@@ -422,9 +421,9 @@ impl Registry {
         Ok(registry)
     }
     /// Persist one server's `enabled` flag to `path` (the global
-    /// language-servers.toml). The whole registry is re-serialised (comments
-    /// in a hand-edited file are not preserved) and swapped in atomically, so a
-    /// crash never leaves a half-written file. Unknown ids are rejected.
+    /// language-servers.toml) and swap the file in atomically, so a crash never
+    /// leaves a half-written file. Unknown ids are rejected. Two windows
+    /// writing at once can still lose one update (last writer wins).
     fn write_enabled(
         &mut self,
         path: &std::path::Path,
@@ -436,7 +435,21 @@ impl Registry {
             .get_mut(name)
             .with_context(|| format!("Unknown language server {name}"))?;
         server.enabled = enabled;
-        let text = toml::to_string_pretty(&*self)?;
+        // Edit only the one key when the file already has the entry, so
+        // comments and hand-written formatting survive. Otherwise (the entry
+        // comes from the built-in defaults) write the whole registry.
+        let edited = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.parse::<toml_edit::Document>().ok())
+            .and_then(|mut doc| {
+                doc.get("servers")?.get(name)?;
+                doc["servers"][name]["enabled"] = toml_edit::value(enabled);
+                Some(doc.to_string())
+            });
+        let text = match edited {
+            Some(text) => text,
+            None => toml::to_string_pretty(&*self)?,
+        };
         let dir = path.parent().context("Invalid language-servers.toml path")?;
         let mut tmp = tempfile::Builder::new()
             .prefix(".language-servers-")
@@ -644,9 +657,18 @@ impl Registry {
             "PHPantom download failed: HTTP {}",
             response.status()
         );
-        let bytes = response.bytes()?;
+        const MAX_DOWNLOAD: u64 = 64 * 1024 * 1024;
         ensure!(
-            bytes.len() < 64 * 1024 * 1024,
+            response.content_length().is_none_or(|len| len < MAX_DOWNLOAD),
+            "PHPantom download too large"
+        );
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(response, MAX_DOWNLOAD + 1),
+            &mut bytes,
+        )?;
+        ensure!(
+            (bytes.len() as u64) < MAX_DOWNLOAD,
             "PHPantom download too large"
         );
         ensure!(
@@ -662,7 +684,9 @@ impl Registry {
             .prefix(".phpantom-")
             .tempfile_in(dir)?;
         std::io::Write::write_all(&mut tmp, &executable)?;
-        tmp.persist(&binary)?;
+        tmp.persist(&binary).with_context(|| {
+            "Could not replace the managed PHPantom executable (on Windows it cannot be replaced while PHPantom is running; stop it and retry)"
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -958,7 +982,8 @@ enabled = true
         let phpantom = &registry.servers["phpantom"];
         assert!(phpantom.enabled);
         assert!(is_phpantom_default(phpantom));
-        assert_eq!(phpantom.initialization_options["workspaceTrusted"], false);
+        // 1.0.0 has no trust option, so none is sent.
+        assert_eq!(phpantom.initialization_options, serde_json::json!({}));
         assert_eq!(registry.server("php", false).unwrap().0, "phpantom");
         // Another enabled PHP server never outranks the default provider.
         registry.servers.get_mut("intelephense").unwrap().enabled = true;
@@ -1006,10 +1031,83 @@ enabled = false
         assert!(!kept.servers["phpantom"].enabled);
     }
     #[test]
+    fn legacy_default_registry_seeds_phpantom_enabled() {
+        // A registry written before PHPantom existed: only stock entries, all
+        // disabled. The default must reach these users.
+        let mut legacy: Registry = toml::from_str(
+            r#"
+[servers.php]
+languages = ["php", "blade"]
+command = "phpactor"
+args = ["language-server"]
+enabled = false
+[servers.intelephense]
+languages = ["php"]
+command = "intelephense"
+args = ["--stdio"]
+enabled = false
+[servers.laravel-lsp]
+languages = ["php", "blade"]
+command = "laravel-lsp"
+enabled = false
+"#,
+        )
+        .unwrap();
+        legacy.seed_phpantom();
+        assert!(legacy.servers["phpantom"].enabled);
+        assert_eq!(legacy.server("php", true).unwrap().0, "phpantom");
+    }
+    #[test]
+    fn enabled_laravel_lsp_in_a_legacy_registry_keeps_php_and_seeds_phpantom_off() {
+        let mut legacy: Registry = toml::from_str(
+            r#"
+[servers.laravel-lsp]
+languages = ["php", "blade"]
+command = "laravel-lsp"
+enabled = true
+requires-laravel = true
+"#,
+        )
+        .unwrap();
+        legacy.seed_phpantom();
+        assert!(!legacy.servers["phpantom"].enabled);
+        assert_eq!(legacy.server("php", true).unwrap().0, "laravel-lsp");
+    }
+    #[test]
+    fn write_enabled_keeps_comments_in_an_existing_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("language-servers.toml");
+        std::fs::write(
+            &path,
+            "# my notes\n[servers.phpantom]\nlanguages = [\"php\"]\ncommand = \"phpantom_lsp\"\nenabled = true # keep\n",
+        )
+        .unwrap();
+        let mut registry: Registry =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        registry.write_enabled(&path, "phpantom", false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# my notes"));
+        assert!(text.contains("enabled = false"));
+    }
+    #[test]
     fn phpantom_pins_cover_every_platform_and_overrides_are_not_managed() {
         if let Some(asset) = phpantom_asset() {
             assert_eq!(asset.archive.len(), 64);
             assert_eq!(asset.binary.len(), 64);
+            assert!(asset.archive.chars().all(|c| c.is_ascii_hexdigit()));
+            assert!(asset.binary.chars().all(|c| c.is_ascii_hexdigit()));
+            // Digests re-hashed against the served 1.0.0 release assets.
+            let known = [
+                ("x86_64-unknown-linux-gnu", "1fffb616066988a3f5fd17cf012c5f79ce5b6c2dfaee62960839607299fc2906", "c70c8331e761d5939b46d8d2566f1f3bbe53adc6c670dcb6e390abbae6e035eb"),
+                ("aarch64-unknown-linux-gnu", "a95fb1cea746992f2b8570e1b7f4f6a5fdf0a294ebe7a9e891252c2a835ff326", "99e68915f13ddeeaec03c647d5f35190a27c8366d9c0dcad71b8e351df78d0d8"),
+                ("x86_64-apple-darwin", "c2557cb0fce25984ed2bd0517eb6563f9ae62adc9b0f7f343f07293265516d1c", "22bbda0e1cb2c074ea4e8b24da7a2c583d250deb9c28c6ee41069080685e8442"),
+                ("aarch64-apple-darwin", "9c4739327f822f4f3bde4706b722850da2217cb754292ac2dbbfd93ada282543", "f6b635e68adf2a96f4415d25759259dd87580eb55c8649dafc6c91415e060729"),
+                ("x86_64-pc-windows-msvc", "372b84576c4cf6de2f27a5b2194fb4323e6202e51c105b5cd55a28327ed58e92", "32d364fcd7407b1407c0f6b60676f9ac41e563ddd3a58f174e3a688b242a8d8b"),
+                ("aarch64-pc-windows-msvc", "5f8b11e534a496d0fb2b860baa8d54eff282fb7b81ceceef4fa08971cf609c88", "b5a8aadbf25a276da34e964b305aba7ab41229706a57d21b5d4b5356353ee502"),
+            ];
+            assert!(known.iter().any(|(target, archive, binary)| {
+                *target == asset.target && *archive == asset.archive && *binary == asset.binary
+            }));
         }
         let mut own = Registry::default().servers["phpantom"].clone();
         own.command = "/opt/phpantom/phpantom_lsp".into();

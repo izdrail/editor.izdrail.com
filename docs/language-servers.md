@@ -83,9 +83,12 @@ Laravel/Blade and Symfony/Twig, and indexes in the background.
   provider is substituted. With `auto-install = false` nothing is downloaded.
 - Updates: only by changing the pin in a new editor release. PHPantom's own
   self-update is never invoked and PATH is not searched for the stock entry.
-- Workspace: only started when a folder is open. Project tools PHPantom can run
-  (PHPStan, PHPCS, PHPMD, Mago, formatters) execute project code, so the editor
-  sends `workspaceTrusted = false`; they stay off.
+- Workspace: only started when a folder is open. PHPantom 1.0.0 has no trust
+  option. It auto-detects and runs project tools (PHPStan, PHPCS, PHPMD, Mago,
+  Pint, php-cs-fixer, phpcbf) from the opened repository's `vendor/bin`, which
+  executes project code, and a project's own `.phpantom.toml` can set those
+  commands. Open only projects you trust. The editor has no workspace-trust
+  gate for this yet.
 - Disable: set `enabled = false` in `[servers.phpantom]` of
   `language-servers.toml` and restart the workspace. PHP then goes to the next
   enabled server (`php` = phpactor needs `phpactor-opt-in = true`,

@@ -891,7 +891,7 @@ impl Manager {
 /// Features a running server offers that the editor client also wires today
 /// (completion, hover, definition, pushed diagnostics). Never lists what the
 /// client cannot use, so the settings page does not over-promise.
-fn provider_features(name: &str, capabilities: &Value) -> Vec<String> {
+fn provider_features(_name: &str, capabilities: &Value) -> Vec<String> {
     let has = |key: &str| {
         capabilities
             .get(key)
@@ -907,9 +907,8 @@ fn provider_features(name: &str, capabilities: &Value) -> Vec<String> {
     if has("hoverProvider") {
         features.push("Hover documentation".to_string());
     }
-    features.push("Diagnostics".to_string());
-    if name == "phpantom" {
-        features.push("Laravel / Symfony support".to_string());
+    if has("diagnosticProvider") {
+        features.push("Diagnostics".to_string());
     }
     features
 }
@@ -1254,12 +1253,10 @@ mod tests {
             "hoverProvider": false, "definitionProvider": true});
         assert_eq!(
             provider_features("other", &caps),
-            vec!["Code completion", "Go to definition", "Diagnostics"]
+            vec!["Code completion", "Go to definition"]
         );
-        assert!(
-            provider_features("phpantom", &caps)
-                .contains(&"Laravel / Symfony support".to_string())
-        );
+        let with_diag = json!({"diagnosticProvider": {}});
+        assert_eq!(provider_features("phpantom", &with_diag), vec!["Diagnostics"]);
     }
     #[test]
     fn phpactor_is_not_spawned_without_a_workspace() {
