@@ -277,6 +277,16 @@ fn is_laravel_lsp_default(server: &Server) -> bool {
         && server.packages.is_empty()
         && server.args.is_empty()
 }
+/// Enable or disable one server in the global language-servers.toml. A legacy
+/// registry is upgraded (PHPantom seeded) first, so the user's choice is
+/// stored for good.
+pub fn set_server_enabled(name: &str, enabled: bool) -> Result<()> {
+    let path = Directory::config_directory()
+        .context("No config directory")?
+        .join("language-servers.toml");
+    let mut registry = Registry::load()?;
+    registry.write_enabled(&path, name, enabled)
+}
 /// Stock command that selects the managed PHPantom binary. It is a marker,
 /// not a PATH lookup: a user who wants their own build sets `command` to a
 /// path in language-servers.toml.
@@ -410,6 +420,30 @@ impl Registry {
         registry.normalize_stock_args();
         registry.seed_phpantom();
         Ok(registry)
+    }
+    /// Persist one server's `enabled` flag to `path` (the global
+    /// language-servers.toml). The whole registry is re-serialised (comments
+    /// in a hand-edited file are not preserved) and swapped in atomically, so a
+    /// crash never leaves a half-written file. Unknown ids are rejected.
+    fn write_enabled(
+        &mut self,
+        path: &std::path::Path,
+        name: &str,
+        enabled: bool,
+    ) -> Result<()> {
+        let server = self
+            .servers
+            .get_mut(name)
+            .with_context(|| format!("Unknown language server {name}"))?;
+        server.enabled = enabled;
+        let text = toml::to_string_pretty(&*self)?;
+        let dir = path.parent().context("Invalid language-servers.toml path")?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".language-servers-")
+            .tempfile_in(dir)?;
+        std::io::Write::write_all(&mut tmp, text.as_bytes())?;
+        tmp.persist(path)?;
+        Ok(())
     }
     /// An existing registry written before PHPantom was built in has no
     /// `phpantom` entry. Add it, but respect the user's earlier choice: if
@@ -1033,6 +1067,26 @@ enabled = false
             builder.into_inner().unwrap().finish().unwrap();
         }
         assert!(extract_phpantom(&other, false).is_err());
+    }
+    #[test]
+    fn enabled_flag_is_persisted_atomically_and_only_for_known_servers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("language-servers.toml");
+        let mut registry = Registry::default();
+        registry.write_enabled(&path, "phpantom", false).unwrap();
+        let mut loaded: Registry =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(!loaded.servers["phpantom"].enabled);
+        assert!(loaded.servers["typescript"].enabled);
+        assert!(loaded.server("php", false).is_none());
+        loaded.write_enabled(&path, "phpantom", true).unwrap();
+        let again: Registry =
+            toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(again.servers["phpantom"].enabled);
+        assert_eq!(again.server("php", false).unwrap().0, "phpantom");
+        assert!(registry.write_enabled(&path, "no-such-server", true).is_err());
+        // Only the config file remains: no leftover temp files.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
     #[test]
     fn stock_phpactor_entry_without_args_is_backfilled() {

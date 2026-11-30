@@ -85,10 +85,33 @@ pub struct PhpIndexSymbol {
     pub column: usize,
 }
 
+/// State of one language-server provider as the settings UI shows it.
+/// `state` is one of: running, stopped (enabled, not started yet), failed,
+/// missing (not installed / no build / not configured), disabled.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct LspProviderStatus {
+    pub name: String,
+    pub enabled: bool,
+    pub state: String,
+    pub server_name: Option<String>,
+    pub version: Option<String>,
+    pub last_error: Option<String>,
+    /// Registry id of the server that currently serves PHP, if any.
+    pub active_provider: Option<String>,
+    /// Features the running server offers AND the editor client wires.
+    pub features: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[serde(tag = "method", content = "params")]
 pub enum ProxyRequest {
+    /// `action` is status, enable, disable or restart; `name` is the
+    /// language-servers.toml registry id (for example `phpantom`).
+    LspProviderControl {
+        action: String,
+        name: String,
+    },
     PhpCompletionQuery {
         #[serde(default)]
         preferred_namespace: Option<String>,
@@ -420,6 +443,9 @@ pub enum ProxyNotification {
 #[serde(rename_all = "snake_case")]
 #[serde(tag = "method", content = "params")]
 pub enum ProxyResponse {
+    LspProviderStatusResponse {
+        status: LspProviderStatus,
+    },
     PhpIndexQuery {
         state: String,
         symbols: Vec<PhpIndexSymbol>,
@@ -1012,6 +1038,21 @@ impl ProxyRpcHandler {
                 request_id,
                 path,
                 position,
+            },
+            f,
+        );
+    }
+
+    pub fn lsp_provider_control(
+        &self,
+        action: &str,
+        name: &str,
+        f: impl ProxyCallback + 'static,
+    ) {
+        self.request_async(
+            ProxyRequest::LspProviderControl {
+                action: action.to_string(),
+                name: name.to_string(),
             },
             f,
         );
