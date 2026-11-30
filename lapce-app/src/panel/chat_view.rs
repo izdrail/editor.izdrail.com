@@ -431,6 +431,10 @@ fn send(tab: &WindowTabData) {
             learn_note(tab, &note);
             return;
         }
+        Some(Ok(chat::SlashCommand::Context)) => {
+            context_command(tab);
+            return;
+        }
         Some(Err(message)) => {
             data.error.set(message);
             return;
@@ -1867,6 +1871,44 @@ fn learn_note(tab: &WindowTabData, note: &str) {
                 "Noted. Later chat messages in this project include your recent knowledge notes."
                     .to_string(),
             ),
+            context: String::new(),
+            steps: tab.scope.create_rw_signal(Vec::new()),
+        });
+    });
+    data.input.set(String::new());
+    data.error.set(String::new());
+    data.persist(save);
+}
+
+/// `/context`: show what the Chat lane would send, locally. No model
+/// call, no file writes, nothing added to the conversation history.
+fn context_command(tab: &WindowTabData) {
+    let data = tab.chat.clone();
+    let knowledge = tab
+        .workspace
+        .path
+        .as_ref()
+        .and_then(|r| {
+            std::fs::read_to_string(r.join(".lapce").join("knowledge.md")).ok()
+        })
+        .and_then(|t| chat::knowledge_excerpt(&t));
+    let ctx = context(tab);
+    let report = chat::context_report(
+        &data.history.get_untracked(),
+        knowledge.as_deref(),
+        ctx.as_ref(),
+    );
+    let save = tab.common.config.get_untracked().ai_chat.save_history;
+    data.turns.update(|turns| {
+        turns.push(Turn {
+            role: "You",
+            text: tab.scope.create_rw_signal("/context".to_string()),
+            steps: tab.scope.create_rw_signal(Vec::new()),
+            context: "local report, not sent to the model".into(),
+        });
+        turns.push(Turn {
+            role: "Assistant",
+            text: tab.scope.create_rw_signal(report),
             context: String::new(),
             steps: tab.scope.create_rw_signal(Vec::new()),
         });

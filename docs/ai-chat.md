@@ -92,6 +92,7 @@ Antigravity's catalog (verified against antigravity.google/docs/slash-commands
 - `/btw <message>` - one-off side question: answered like chat, but not
   added to the conversation history and not persisted. The turn is
   labeled "Side question" in the panel.
+- `/context` - local report of what the next Chat message sends: system prompt, conversation (messages sent of total, older ones not sent), project knowledge and the open editor context, as rough token estimates (about 4 bytes per token). No model call, nothing added to the history, no percentage of a model limit (the model's window is not known here). `/compact` is not available yet.
 - `/learn <note>` - append a project knowledge note to
   `.lapce/knowledge.md` (item 159). Later chat sends in this project
   fold the newest notes (tail, capped at 4 KiB) into the prompt as
