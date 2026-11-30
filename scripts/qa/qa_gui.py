@@ -115,9 +115,10 @@ class Gui:
         out = subprocess.check_output(['xdotool', 'getwindowgeometry', '--shell', self.window], env=self.env, text=True)
         return dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
 
-    def _tsv(self, image, left, top, psm):
-        from PIL import Image, ImageOps, ImageStat
-        crop = image.crop((left, top, image.width, image.height)).convert('RGB')
+    def _tsv(self, image, box, psm):
+        from PIL import ImageOps, ImageStat
+        left, top, right, bottom = box
+        crop = image.crop((left, top, min(right, image.width), min(bottom, image.height))).convert('RGB')
         if ImageStat.Stat(crop.convert('L')).median[0] < 128:
             crop = ImageOps.invert(crop)
         scaled = self.out / 'ocr-tmp.png'
@@ -131,19 +132,27 @@ class Gui:
             row['height'] = str(max(1, int(row['height']) // 3))
         return [r for r in rows if (r.get('text') or '').strip()]
 
+    # Whole-window OCR finds nothing on a 1500x1000 screen (the 46456534896
+    # capture proves it: page segmentation drops the small palette rows),
+    # while a tight crop of the same pixels reads fine. So always crop.
+    PALETTE = (440, 0, 1010, 130)       # command palette overlay under the title bar
+    EDITOR = (250, 60, 1420, 570)       # editor area, where scratch views open
+
     def words(self, path, region='panel'):
-        """OCR words. region 'panel' is the right chat strip, 'all' the window."""
+        """OCR words. region: 'panel' (right chat strip), 'all', or a box (l, t, r, b) in screen pixels."""
         from PIL import Image
         image = Image.open(path)
         g = self.geometry()
         x, w = int(g['X']), int(g['WIDTH'])
-        left = max(0, x + w - 380) if region == 'panel' else max(0, x)
-        # The command palette overlay sits at the very top of the window, so
-        # whole-window OCR starts at y=0. The chat strip can skip the title bar.
-        top = 50 if region == 'panel' else 0
+        if region == 'panel':
+            box = (max(0, x + w - 380), 50, image.width, image.height)
+        elif region == 'all':
+            box = (max(0, x), 0, image.width, image.height)
+        else:
+            box = region
         rows = []
         for psm in (6, 11):
-            rows += self._tsv(image, left, top, psm)
+            rows += self._tsv(image, box, psm)
         return rows
 
     def text(self, path, region='panel'):
@@ -166,6 +175,11 @@ class Gui:
             raise RuntimeError(f'Missing click target: {value}')
         w = found[index]
         self.run('mousemove', str(int(w['left']) + int(w['width']) // 2), str(int(w['top']) + int(w['height']) // 2), 'click', '1')
+
+    def click_window(self, from_right, from_bottom):
+        """Click a point measured from the window's bottom-right corner (fixed 1443x900 layout)."""
+        g = self.geometry()
+        self.run('mousemove', str(int(g['X']) + int(g['WIDTH']) - from_right), str(int(g['Y']) + int(g['HEIGHT']) - from_bottom), 'click', '1')
 
     def palette(self, command):
         self.key('F1')

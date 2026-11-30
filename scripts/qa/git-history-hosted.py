@@ -27,17 +27,17 @@ try:
     gui.shot('file-open')
     gui.palette('File History')
     # The list is a palette over the whole window, so OCR the window.
-    listing = gui.wait_text('second', 'file-history-list', region='all')
-    if 'first' not in gui.text(listing, 'all'):
+    listing = gui.wait_text('second', 'file-history-list', region=Gui.PALETTE)
+    if 'first' not in gui.text(listing, Gui.PALETTE):
         raise RuntimeError('File history list is missing the first commit')
     gui.key('Return')
-    shown = gui.wait_text('authordate', 'file-history-commit', timeout=20, region='all')
-    if 'example.txt' not in gui.text(shown, 'all'):
+    shown = gui.wait_text('authordate', 'file-history-commit', timeout=20, region=Gui.EDITOR)
+    if 'example.txt' not in gui.text(shown, Gui.EDITOR):
         raise RuntimeError('Commit view does not name example.txt')
     gui.palette('Compare With Branch')
-    gui.wait_text('basebranch', 'compare-list', timeout=20, region='all')
+    gui.wait_text('basebranch', 'compare-list', timeout=20, region=Gui.PALETTE)
     gui.key('Return')
-    diff = gui.wait_text('diff', 'compare-diff', timeout=20, region='all')
+    diff = gui.wait_text('diff', 'compare-diff', timeout=20, region=Gui.EDITOR)
     if gui.project.joinpath('example.txt').read_text() != 'two\n':
         raise RuntimeError('Read-only commands changed the file')
     (gui.out / 'result.txt').write_text('File History listed both commits and opened the commit view; Compare listed the branch and opened a diff; file unchanged. Pixels need inspection.\n')

@@ -33,16 +33,17 @@ try:
     # The reads approval row exists only in Ask, Plan and Act. The panel
     # starts in Chat, so open the mode menu (the "Chat" button next to the
     # model picker, near the bottom) and pick Act first.
-    chat_buttons = [w for w in gui.words(initial) if w['text'].lower() == 'chat' and int(w['top']) > 600]
-    if not chat_buttons:
-        raise RuntimeError('Mode button not found in the composer')
-    b = max(chat_buttons, key=lambda r: int(r['top']))
-    gui.run('mousemove', str(int(b['left']) + int(b['width']) // 2), str(int(b['top']) + int(b['height']) // 2), 'click', '1')
+    # The Chat pill is at image (1047,703) of a 1313x875 capture of the 1443x900
+    # window, i.e. 247px from the right edge and 96px from the bottom. Clicking
+    # by geometry avoids OCR on the small pill; the menu is then read by OCR.
+    gui.click_window(247, 96)
     time.sleep(1)
     menu = gui.shot('mode-menu')
-    acts = [w for w in gui.words(menu) if w['text'].lower() == 'act' and int(w['top']) > 300]
+    from_geo = gui.geometry()
+    menu_box = (int(from_geo['X']) + int(from_geo['WIDTH']) - 480, int(from_geo['Y']) + int(from_geo['HEIGHT']) - 520, int(from_geo['X']) + int(from_geo['WIDTH']), int(from_geo['Y']) + int(from_geo['HEIGHT']) - 60)
+    acts = [w for w in gui.words(menu, menu_box) if w['text'].lower().strip('.,:;') == 'act']
     if not acts:
-        raise RuntimeError('Act entry not found in the mode menu')
+        raise RuntimeError('Act entry not found in the mode menu, see 05-mode-menu.png')
     a = acts[0]
     gui.run('mousemove', str(int(a['left']) + int(a['width']) // 2), str(int(a['top']) + int(a['height']) // 2), 'click', '1')
     time.sleep(1)
