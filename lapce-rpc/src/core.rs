@@ -71,6 +71,10 @@ pub enum CoreNotification {
     WorkspaceFileChange,
     PublishDiagnostics {
         diagnostics: PublishDiagnosticsParams,
+        /// Id of the language server that published them (its registry name).
+        /// None for plugin-hosted servers, which share one slot.
+        #[serde(default)]
+        source: Option<String>,
     },
     ServerStatus {
         params: ServerStatusParams,
@@ -349,7 +353,10 @@ impl CoreRpcHandler {
     }
 
     pub fn publish_diagnostics(&self, diagnostics: PublishDiagnosticsParams) {
-        self.notification(CoreNotification::PublishDiagnostics { diagnostics });
+        self.notification(CoreNotification::PublishDiagnostics {
+            diagnostics,
+            source: None,
+        });
     }
 
     pub fn server_status(&self, params: ServerStatusParams) {

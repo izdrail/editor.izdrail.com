@@ -2525,6 +2525,7 @@ impl MainSplitData {
                 self.docs.update(|x| {
                     x.remove(path);
                 });
+                crate::diagnostic_merge::clear(path);
             }
         }
     }

@@ -285,6 +285,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phpantom_insert_text_shapes() {
+        // Recorded from PHPantom 1.0.0, which sends snippet insertText with
+        // no textEdit even when the client declares snippetSupport false.
+        // Method row: the cursor ends at $0, right after the parentheses.
+        let parsed = Snippet::from_str("make()$0").unwrap();
+        assert_eq!(parsed.text(), "make()");
+        assert_eq!(parsed.tabs(0), vec![(0, (6, 6))]);
+
+        // The g04 row: the escaped dollar inside the placeholder must come
+        // out as a literal `$`, not a tabstop.
+        let parsed =
+            Snippet::from_str("assertNotOutgoing(${1:\\$mailable})$0").unwrap();
+        assert_eq!(parsed.text(), "assertNotOutgoing($mailable)");
+        assert_eq!(parsed.tabs(0), vec![(1, (18, 27)), (0, (28, 28))]);
+
+        // A plain placeholder: text shown as-is, cursor starts inside it.
+        let parsed = Snippet::from_str("render(${1:template})$0").unwrap();
+        assert_eq!(parsed.text(), "render(template)");
+        assert_eq!(parsed.tabs(0), vec![(1, (7, 15)), (0, (16, 16))]);
+    }
+
+    #[test]
     fn test_snippet() {
         use SnippetElement::*;
 

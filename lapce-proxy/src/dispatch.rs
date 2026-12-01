@@ -1719,6 +1719,37 @@ impl ProxyHandler for Dispatcher {
                     },
                 );
             }
+            LspProviderControl { action, name } => match &self.lsp {
+                Some(lsp) => {
+                    let proxy = self.proxy_rpc.clone();
+                    lsp.send(crate::lsp::Job::Control {
+                        action,
+                        name,
+                        callback: Box::new(move |result| {
+                            proxy.handle_response(
+                                id,
+                                result
+                                    .map(|status| {
+                                        ProxyResponse::LspProviderStatusResponse {
+                                            status,
+                                        }
+                                    })
+                                    .map_err(|message| RpcError {
+                                        code: -32603,
+                                        message,
+                                    }),
+                            );
+                        }),
+                    });
+                }
+                None => self.respond_rpc(
+                    id,
+                    Err(RpcError {
+                        code: -32601,
+                        message: "language server manager not running".into(),
+                    }),
+                ),
+            },
             LspFoldingRange { path } => {
                 let merge = FirstOk::new(
                     self.proxy_rpc.clone(),

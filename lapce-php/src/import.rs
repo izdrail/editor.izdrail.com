@@ -242,6 +242,64 @@ impl ImportContext {
         cx
     }
 
+    /// Whether the header had anything the parser does not model (braced or
+    /// repeated namespace, group `use`, ...). Callers must fall back safe.
+    pub fn is_ambiguous(&self) -> bool {
+        self.ambiguous
+    }
+
+    /// The alias this file already binds to `fqcn` (case-insensitive), when
+    /// it imports that class.
+    pub fn bound_alias(&self, fqcn: &str) -> Option<&str> {
+        let fq = fqcn.trim().trim_start_matches('\\');
+        if fq.is_empty() {
+            return None;
+        }
+        self.uses
+            .iter()
+            .find(|u| u.full.eq_ignore_ascii_case(fq))
+            .map(|u| u.short.as_str())
+    }
+
+    /// Whether `short` is already owned by an import or a class-like
+    /// declared in this file (case-insensitive).
+    pub fn name_taken(&self, short: &str) -> bool {
+        self.taken(&short.to_lowercase())
+    }
+
+    /// What a bare or leading-backslash class-like name resolves to in this
+    /// file (an FQCN without a leading backslash), or None when the header
+    /// is ambiguous. `extra_import` is a `(fqcn, alias)` pair a completion
+    /// edit is about to add, counted as if already present.
+    pub fn resolve(
+        &self,
+        name: &str,
+        extra_import: Option<(&str, &str)>,
+    ) -> Option<String> {
+        if self.ambiguous {
+            return None;
+        }
+        let n = name.trim();
+        if n.is_empty() {
+            return None;
+        }
+        if let Some(abs) = n.strip_prefix('\\') {
+            return if abs.is_empty() { None } else { Some(abs.to_owned()) };
+        }
+        if let Some((fq, alias)) = extra_import {
+            if alias.eq_ignore_ascii_case(n) {
+                return Some(fq.trim_start_matches('\\').to_owned());
+            }
+        }
+        if let Some(u) = self.uses.iter().find(|u| u.short.eq_ignore_ascii_case(n)) {
+            return Some(u.full.clone());
+        }
+        Some(match self.namespace.as_deref() {
+            Some(ns) if !ns.is_empty() => format!("{ns}\\{n}"),
+            _ => n.to_owned(),
+        })
+    }
+
     fn nl(&self) -> &'static str {
         if self.crlf { "\r\n" } else { "\n" }
     }
@@ -498,6 +556,35 @@ mod tests {
         let src = "<?php\nnamespace Ünï;";
         let (_, out) = apply(src, "Lib\\X");
         assert_eq!(out, "<?php\nnamespace Ünï;\n\nuse Lib\\X;\n");
+    }
+
+    #[test]
+    fn resolve_and_bound_alias_for_the_apply_time_guard() {
+        let src = "<?php\nnamespace App;\n\nuse Lib\\User;\nuse Lib\\Thing as Th;\n\nclass A {}\n";
+        let ctx = ImportContext::parse(src);
+        assert!(!ctx.is_ambiguous());
+        assert_eq!(ctx.bound_alias("Lib\\User"), Some("User"));
+        assert_eq!(ctx.bound_alias("lib\\thing"), Some("Th"));
+        assert_eq!(ctx.bound_alias("Other\\User"), None);
+        assert!(ctx.name_taken("user"));
+        assert!(ctx.name_taken("th"));
+        assert!(ctx.name_taken("a"));
+        assert!(!ctx.name_taken("free"));
+        assert_eq!(ctx.resolve("User", None).as_deref(), Some("Lib\\User"));
+        assert_eq!(ctx.resolve("Th", None).as_deref(), Some("Lib\\Thing"));
+        assert_eq!(ctx.resolve("\\Lib\\User", None).as_deref(), Some("Lib\\User"));
+        assert_eq!(ctx.resolve("Local", None).as_deref(), Some("App\\Local"));
+        assert_eq!(
+            ctx.resolve("SupportStr", Some(("Lib\\Str", "SupportStr"))).as_deref(),
+            Some("Lib\\Str")
+        );
+        let amb = ImportContext::parse("<?php\nnamespace A;\nnamespace B;\n");
+        assert!(amb.is_ambiguous());
+        assert_eq!(amb.resolve("User", None), None);
+        // function/const imports neither bind nor block a class name.
+        let fns = ImportContext::parse("<?php\nnamespace App;\nuse function Lib\\helper;\n");
+        assert!(!fns.name_taken("helper"));
+        assert_eq!(fns.resolve("helper", None).as_deref(), Some("App\\helper"));
     }
 
     #[test]

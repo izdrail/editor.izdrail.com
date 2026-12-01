@@ -1849,7 +1849,14 @@ impl Doc {
                 })
                 .unwrap_or_default()
         });
-        let server_ranges=diagnostics.iter().map(|d|d.range).collect::<Vec<_>>();
+        // A native diagnostic yields only to a server diagnostic it really
+        // overlaps, or to one on the same line with the same message
+        // (diagnostic_merge::native_yields). An unrelated server diagnostic
+        // on the same line no longer hides it.
+        let server_diags = diagnostics
+            .iter()
+            .map(|d| (d.range, d.message.clone()))
+            .collect::<Vec<_>>();
         self.buffer.with_untracked(|buffer| {
             for notice in native {
                 let range = lsp_types::Range::new(
@@ -1857,7 +1864,14 @@ impl Doc {
                     buffer.offset_to_position(notice.range.end),
                 );
                 // Any authoritative server diagnostic at the same range wins.
-                if server_ranges.iter().any(|r| r.start.line <= range.end.line && range.start.line <= r.end.line) {
+                if server_diags.iter().any(|(r, message)| {
+                    crate::diagnostic_merge::native_yields(
+                        r,
+                        message,
+                        &range,
+                        &notice.message,
+                    )
+                }) {
                     continue;
                 }
                 diagnostics.push_back(Diagnostic {

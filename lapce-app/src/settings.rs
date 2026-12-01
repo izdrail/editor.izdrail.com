@@ -276,6 +276,23 @@ impl SettingsData {
                 }
             }
 
+            // Languages: header-only section; its panel is php_settings_view.
+            {
+                let pos = cx.create_rw_signal(Point::new(0.0, item_height_accum));
+                data_items.push_back(SettingsItem {
+                    kind: "Languages".to_string(),
+                    name: "".to_string(),
+                    field: "".to_string(),
+                    filter_text: "languages php phpantom language server".to_string(),
+                    description: "".to_string(),
+                    value: SettingsValue::Empty,
+                    serde_value: Value::Null,
+                    pos,
+                    size: size_signal("Languages", ""),
+                    header: true,
+                });
+                data_kinds.push_back(("Languages".to_string(), pos));
+            }
             filtered_items.set(data_items.clone());
             items.set(data_items);
 
@@ -371,20 +388,96 @@ fn ai_settings_section(kind: &str) -> &str {
     }
 }
 
+/// The panel a section header row renders, if any. The single source for
+/// both settings_item_view's dispatch and the search reveals_alone flag,
+/// so a new header-only section is searchable the day it is added.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HeaderPanel {
+    Ai,
+    Debug,
+    Languages,
+}
+
+fn header_panel(kind: &str) -> Option<HeaderPanel> {
+    if kind == "AI" {
+        Some(HeaderPanel::Ai)
+    } else if kind.eq_ignore_ascii_case("debug") {
+        Some(HeaderPanel::Debug)
+    } else if kind == "Languages" {
+        Some(HeaderPanel::Languages)
+    } else {
+        None
+    }
+}
+
+/// A search match on a panel header reveals the header even with no child
+/// rows; any other matching-but-empty section heading stays hidden.
+fn header_renders_panel(kind: &str) -> bool {
+    header_panel(kind).is_some()
+}
+
+/// One searchable row per settings item: (is_header, text, reveals_alone).
+/// A section header matches on its name AND its keywords, so "php" finds
+/// the Languages section; a plain setting keeps its own filter text only.
+fn settings_search_row(
+    header: bool,
+    kind: &str,
+    filter_text: &str,
+) -> (bool, String, bool) {
+    if header {
+        (true, format!("{kind} {filter_text}"), header_renders_panel(kind))
+    } else {
+        (false, filter_text.to_string(), false)
+    }
+}
+
+/// Section highlighted in the switcher for a viewport. The probe line sits
+/// 30px below the viewport top; a short trailing section (Languages is
+/// header-only) can never scroll its header above that line, so a viewport
+/// bottom at the end of the content counts as the last section.
+fn current_section(
+    offsets: &[(String, f64)],
+    viewport_top: f64,
+    viewport_bottom: f64,
+    total: f64,
+) -> String {
+    if total > viewport_bottom - viewport_top
+        && viewport_bottom >= total - 1.0
+    {
+        if let Some((kind, _)) = offsets.last() {
+            return kind.clone();
+        }
+    }
+    let y = viewport_top + 30.0;
+    offsets
+        .iter()
+        .rev()
+        .find(|(_, top)| *top <= y)
+        .map(|(kind, _)| kind.clone())
+        .unwrap_or_else(|| "Core".into())
+}
+
 /// Keep headers only when their section contains a matching row. Matching a
 /// section title reveals that section, not unrelated empty headings.
-fn settings_search_indices(rows: &[(bool, String)], pattern: &str) -> Vec<usize> {
+fn settings_search_indices(rows: &[(bool, String, bool)], pattern: &str) -> Vec<usize> {
     let pattern = pattern.trim().to_lowercase();
     if pattern.is_empty() { return (0..rows.len()).collect(); }
     let mut result = Vec::new();
     let mut header = None;
     let mut section_matches = false;
     let mut emitted_header = false;
-    for (index, (is_header, text)) in rows.iter().enumerate() {
+    for (index, (is_header, text, reveals_alone)) in rows.iter().enumerate() {
         if *is_header {
             header = Some(index);
             section_matches = text.to_lowercase().contains(&pattern);
             emitted_header = false;
+            // A header whose row renders the section's panel is itself the
+            // content; emit it on match instead of waiting for child rows
+            // that may not exist (Languages is header-only).
+            if section_matches && *reveals_alone {
+                result.push(index);
+                emitted_header = true;
+            }
         } else if section_matches || text.to_lowercase().contains(&pattern) {
             if !emitted_header {
                 if let Some(header) = header { result.push(header); }
@@ -398,12 +491,100 @@ fn settings_search_indices(rows: &[(bool, String)], pattern: &str) -> Vec<usize>
 
 #[cfg(test)]
 mod settings_search_tests {
-    use super::settings_search_indices;
-    fn rows() -> Vec<(bool,String)> { [(true,"Editor"),(false,"pairing bracket"),(false,"font size"),(true,"AI"),(false,"model endpoint"),(true,"Empty plugin")].into_iter().map(|(h,t)|(h,t.into())).collect() }
+    use super::{
+        HeaderPanel, header_panel, header_renders_panel,
+        settings_search_indices, settings_search_row,
+    };
+    fn rows() -> Vec<(bool,String,bool)> { [(true,"Editor"),(false,"pairing bracket"),(false,"font size"),(true,"AI"),(false,"model endpoint"),(true,"Empty plugin")].into_iter().map(|(h,t)|(h,t.into(),false)).collect() }
     #[test] fn unmatched_search_has_no_orphan_headers() { assert!(settings_search_indices(&rows(),"unknown setting").is_empty()); }
     #[test] fn matching_rows_keep_only_their_own_header() { assert_eq!(settings_search_indices(&rows(),"FONT"),vec![0,2]); assert_eq!(settings_search_indices(&rows(),"endpoint"),vec![3,4]); }
     #[test] fn section_search_reveals_its_settings() { assert_eq!(settings_search_indices(&rows()," editor "),vec![0,1,2]); assert!(settings_search_indices(&rows(),"Empty plugin").is_empty()); }
     #[test] fn empty_search_preserves_order_and_whitespace_is_empty() { assert_eq!(settings_search_indices(&rows(),"  "),vec![0,1,2,3,4,5]); }
+    #[test] fn header_row_matches_section_keywords() {
+        // The Languages header carries "php"/"phpantom" only as keywords, so
+        // a keyword search must find the section and reveal its settings.
+        let rows = vec![
+            settings_search_row(true, "Languages", "languages php phpantom language server"),
+            settings_search_row(false, "Enable PHPantom language server", "enable phpantom language server"),
+        ];
+        assert_eq!(settings_search_indices(&rows, "php"), vec![0, 1]);
+        assert_eq!(settings_search_indices(&rows, "languages"), vec![0, 1]);
+        assert!(settings_search_indices(&rows, "terminal").is_empty());
+    }
+    #[test] fn matching_panel_header_is_revealed_without_children() {
+        // Languages is header-only: a keyword match must emit the header
+        // itself, or the PHPantom panel can never be found by search.
+        let rows = vec![
+            settings_search_row(true, "Languages", "languages php phpantom language server"),
+        ];
+        assert_eq!(settings_search_indices(&rows, "phpantom"), vec![0]);
+        assert_eq!(settings_search_indices(&rows, "php"), vec![0]);
+    }
+    #[test] fn panel_header_with_matching_children_is_emitted_once() {
+        // A panel header that matches AND has matching child rows must
+        // appear exactly once, before its children.
+        let rows = vec![
+            settings_search_row(true, "Languages", "languages php phpantom language server"),
+            settings_search_row(false, "Enable PHPantom language server", "enable phpantom language server"),
+        ];
+        assert_eq!(settings_search_indices(&rows, "php"), vec![0, 1]);
+        assert_eq!(settings_search_indices(&rows, "phpantom"), vec![0, 1]);
+    }
+    #[test] fn panel_dispatch_and_search_flag_agree() {
+        // The view and the search flag read one mapping, so they cannot
+        // drift; pin the historical dispatch casing.
+        assert_eq!(header_panel("AI"), Some(HeaderPanel::Ai));
+        assert_eq!(header_panel("Debug"), Some(HeaderPanel::Debug));
+        assert_eq!(header_panel("debug"), Some(HeaderPanel::Debug));
+        assert_eq!(header_panel("Languages"), Some(HeaderPanel::Languages));
+        assert_eq!(header_panel("Editor"), None);
+        assert_eq!(header_panel("Core"), None);
+        assert_eq!(header_panel("Terminal"), None);
+        assert!(header_renders_panel("Languages"));
+        assert!(!header_renders_panel("Editor"));
+    }
+    #[test] fn empty_section_without_a_panel_stays_hidden() {
+        // The suppression the "Empty plugin" case encodes is unchanged for
+        // headers that render no panel.
+        let rows = vec![(true, "Empty plugin".to_string(), false)];
+        assert!(settings_search_indices(&rows, "empty").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod current_section_tests {
+    use super::current_section;
+
+    fn offsets() -> Vec<(String, f64)> {
+        [("Core", 0.0), ("Editor", 300.0), ("Languages", 900.0)]
+            .into_iter()
+            .map(|(kind, y)| (kind.to_string(), y))
+            .collect()
+    }
+
+    #[test]
+    fn probe_line_picks_the_section_above_it() {
+        assert_eq!(current_section(&offsets(), 0.0, 800.0, 950.0), "Core");
+        assert_eq!(current_section(&offsets(), 320.0, 940.0, 950.0), "Editor");
+    }
+
+    #[test]
+    fn bottom_edge_reaches_a_short_trailing_section() {
+        // Languages is header-only and 50px tall: the viewport can never put
+        // its header above the probe line, but at the end of the content the
+        // last section is current.
+        assert_eq!(current_section(&offsets(), 150.0, 950.0, 950.0), "Languages");
+    }
+
+    #[test]
+    fn page_shorter_than_the_viewport_uses_the_probe_line() {
+        assert_eq!(current_section(&offsets(), 0.0, 1200.0, 950.0), "Core");
+    }
+
+    #[test]
+    fn empty_offsets_fall_back_to_core() {
+        assert_eq!(current_section(&[], 0.0, 800.0, 0.0), "Core");
+    }
 }
 
 pub fn settings_view(
@@ -432,7 +613,12 @@ pub fn settings_view(
         let plugin_items = settings_data.plugin_items.get();
         let mut items = items.get();
         items.extend(plugin_items);
-        let search_rows: Vec<_> = items.iter().map(|item| (item.header, if item.header { item.kind.clone() } else { item.filter_text.clone() })).collect();
+        let search_rows: Vec<_> = items
+            .iter()
+            .map(|item| {
+                settings_search_row(item.header, &item.kind, &item.filter_text)
+            })
+            .collect();
         let indices = settings_search_indices(&search_rows, &pattern);
         let filtered_items = indices.into_iter().map(|index| items[index].clone()).collect();
         filtered_items_signal.set(filtered_items);
@@ -440,10 +626,11 @@ pub fn settings_view(
 
     let ensure_visible = create_rw_signal(Rect::ZERO);
     let settings_content_size = create_rw_signal(Size::ZERO);
-    let scroll_pos = create_rw_signal(Point::ZERO);
+    let viewport_rect = create_rw_signal(Rect::ZERO);
 
     // Derive section offsets from row heights, not child-local rect origins.
     // Header positions must be tracked reactively as earlier rows reflow.
+    // The second element is the total content height.
     let section_offsets = create_memo(move |_| {
         let mut y = 0.0;
         let mut offsets = Vec::new();
@@ -451,14 +638,12 @@ pub fn settings_view(
             if item.header { offsets.push((item.kind.clone(), y)); }
             y += item.size.get().height;
         }
-        offsets
+        (offsets, y)
     });
     let current_kind = create_memo(move |_| {
-        let y = scroll_pos.get().y + 30.0;
-        section_offsets.get().iter().rev()
-            .find(|(_, top)| *top <= y)
-            .map(|(kind, _)| kind.clone())
-            .unwrap_or_else(|| "Core".into())
+        let viewport = viewport_rect.get();
+        let (offsets, total) = section_offsets.get();
+        current_section(&offsets, viewport.y0, viewport.y1, total)
     });
 
     let available_width = create_rw_signal(1000.0_f64);
@@ -614,7 +799,7 @@ pub fn settings_view(
                 .scroll_to(move || {
                     let target = settings_section.get().or_else(|| reflow_anchor.get())?;
                     let target = ai_settings_section(&target);
-                    section_offsets.get().iter().find(|(kind, _)| kind.as_str() == target)
+                    section_offsets.get().0.iter().find(|(kind, _)| kind.as_str() == target)
                         .map(|(_, y)| Point::new(0.0, *y))
                 })
                 .on_resize(move |rect| {
@@ -629,7 +814,7 @@ pub fn settings_view(
                     settings_content_size.set(rect.size());
                 })
                 .on_scroll(move |rect| {
-                    scroll_pos.set(rect.origin());
+                    viewport_rect.set(rect);
                 })
                 .ensure_visible(move || ensure_visible.get())
 
@@ -664,7 +849,8 @@ fn settings_item_view(
     let legacy_connection = item.kind == "ai-autocomplete"
         && matches!(item.field.as_str(), "backend" | "endpoint");
     // One AI section uses the ordinary settings scroll, not a nested viewport.
-    let connection_panel = if item.header && item.kind == "AI" {
+    let panel = if item.header { header_panel(&item.kind) } else { None };
+    let connection_panel = if matches!(panel, Some(HeaderPanel::Ai)) {
         stack((
             label(|| "Chat is the conversation panel. Autocomplete is inline code suggestions. They use separate models; both default to local inference.".to_string())
                 .style(|s| s.max_width_pct(100.0).flex_shrink(0.0)
@@ -690,8 +876,10 @@ fn settings_item_view(
             ai_download_view(settings_data.common.clone()),
             curated_models_view(settings_data.common.clone()),
         )).style(|s| s.flex_col().width_pct(100.0).flex_shrink(0.0).gap(AI_PANEL_GAP)).into_any()
-    } else if item.header && item.kind.eq_ignore_ascii_case("debug") {
+    } else if matches!(panel, Some(HeaderPanel::Debug)) {
         debug_connection_view(settings_data.common.clone()).into_any()
+    } else if matches!(panel, Some(HeaderPanel::Languages)) {
+        crate::php_settings::php_settings_view(settings_data.common.clone()).into_any()
     } else {
         empty().into_any()
     };
@@ -1825,7 +2013,7 @@ fn ai_model_download_view(
     )).style(move |s|s.flex_col().flex_shrink(0.0).gap(8.0).padding_bottom(18.0).font_size(config.get().ui.font_size() as f32))
 }
 
-fn ai_button_style(
+pub(crate) fn ai_button_style(
     s: floem::style::Style,
     config: ReadSignal<Arc<LapceConfig>>,
 ) -> floem::style::Style {

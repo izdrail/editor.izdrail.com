@@ -539,6 +539,40 @@ mod completion_word_start_tests {
     }
 
     #[test]
+    fn snippet_tail_replaces_only_the_typed_prefix() {
+        use lapce_core::{
+            buffer::rope_text::RopeText, editor::EditType, selection::Selection,
+        };
+        // The no-textEdit snippet tail in apply_completion_item_to_view
+        // replaces completion_word_start..next_code_boundary. With
+        // `ma| foo` the range is only `ma`: the text after the cursor is
+        // untouched (the end must not swallow the next token).
+        let mut buffer = Buffer::new("ma foo");
+        let offset = 2;
+        let start = completion_word_start(&buffer, php(), offset);
+        let end = buffer.next_code_boundary(offset);
+        assert_eq!((start, end), (0, 2));
+        buffer.edit(&[(&Selection::region(start, end), "make()")], EditType::Other);
+        assert_eq!(buffer.to_string(), "make() foo");
+    }
+
+    #[test]
+    fn snippet_tail_after_a_member_operator_inserts_in_place() {
+        use lapce_core::{
+            buffer::rope_text::RopeText, editor::EditType, selection::Selection,
+        };
+        // `Mail::|` with nothing typed after the operator: the replace range
+        // is empty, the receiver stays put, the member lands after it.
+        let mut buffer = Buffer::new("Mail:: bar");
+        let offset = 6;
+        let start = completion_word_start(&buffer, php(), offset);
+        let end = buffer.next_code_boundary(offset);
+        assert_eq!((start, end), (6, 6));
+        buffer.edit(&[(&Selection::region(start, end), "make()")], EditType::Other);
+        assert_eq!(buffer.to_string(), "Mail::make() bar");
+    }
+
+    #[test]
     fn blade_name_ranges_follow_case_insensitive_language_routing() {
         for name in ["view.blade.php", "VIEW.BLADE.PHP", "view.Blade.Php"] {
             for (text, expected) in [("<x-forms.in", 3), ("<div wire-ta", 5)] {
@@ -3666,6 +3700,38 @@ impl EditorData {
         })
     }
 
+    /// The stale-edit gate for one accept of `item`, shared by the accept
+    /// path and the resolve callback. Server `additionalTextEdits` are
+    /// positions in the buffer at request time; the decision itself lives
+    /// in `crate::completion::accept_gate` (unit-tested there).
+    fn accept_gate_for(
+        &self,
+        source: crate::completion_sources::CompletionSource,
+        has_source_guard: bool,
+        snapshot: Option<crate::completion::RevSnapshot>,
+        item: &CompletionItem,
+    ) -> crate::completion::AcceptGate {
+        let doc = self.doc();
+        let is_projection = doc.projection.get_untracked().is_some();
+        doc.buffer.with_untracked(|buffer| {
+            let ends: Vec<usize> = item
+                .additional_text_edits
+                .as_ref()
+                .into_iter()
+                .flatten()
+                .map(|edit| buffer.offset_of_position(&edit.range.end))
+                .collect();
+            crate::completion::accept_gate(
+                source,
+                has_source_guard,
+                is_projection,
+                snapshot,
+                buffer,
+                &ends,
+            )
+        })
+    }
+
     pub fn select_completion(&self) {
         let source_guard = self
             .common
@@ -3684,9 +3750,34 @@ impl EditorData {
             .common
             .completion
             .with_untracked(|c| c.current_item().cloned());
+        let snapshot = self
+            .common
+            .completion
+            .with_untracked(|c| c.session_snapshot);
         self.cancel_completion();
         let doc = self.doc();
         if let Some(item) = item {
+            // Projected (Blade) sessions keep their own freshness check, the
+            // source guard: their edit ranges are in source coordinates, not
+            // in this buffer's.
+            // Native items carry their own strict revision check
+            // (native_php_revision, enforced in apply). Every other source
+            // goes through this gate, so a future source that sets
+            // additionalTextEdits is never left ungated.
+            if self.accept_gate_for(
+                item.source,
+                source_guard.is_some(),
+                snapshot,
+                &item.item,
+            ) == crate::completion::AcceptGate::RefuseReRequest
+            {
+                // The text above the cursor changed since the server
+                // computed its import edit: applying it would land in the
+                // wrong place. Refuse and ask the server again.
+                tracing::debug!("stale completion edit refused; re-requesting");
+                self.update_completion(true);
+                return;
+            }
             if item.source == crate::completion_sources::CompletionSource::Lsp
                 && item.item.data.is_some()
             {
@@ -3710,6 +3801,20 @@ impl EditorData {
                     {
                         return;
                     }
+                    // Servers often deliver additionalTextEdits only in the
+                    // resolved item: check those too against the session
+                    // snapshot before anything is applied.
+                    if editor.accept_gate_for(
+                        crate::completion_sources::CompletionSource::Lsp,
+                        source_guard.is_some(),
+                        snapshot,
+                        &item,
+                    ) == crate::completion::AcceptGate::RefuseReRequest
+                    {
+                        tracing::debug!("stale resolved completion edit refused; re-requesting");
+                        editor.update_completion(true);
+                        return;
+                    }
                     if let Some(guard) = source_guard {
                         editor.common.internal_command.send(
                             InternalCommand::ApplyProjectionCompletion {
@@ -3720,6 +3825,7 @@ impl EditorData {
                         );
                         return;
                     }
+                    let item = editor.class_row_import_guard(&item);
                     if let Err(err) = editor.apply_completion_item(&item) {
                         tracing::error!("{:?}", err);
                     }
@@ -3728,7 +3834,7 @@ impl EditorData {
                     item.plugin_id,
                     item.item.clone(),
                     move |result| {
-                        let item =
+                        let resolved =
                             if let Ok(ProxyResponse::CompletionResolveResponse {
                                 item,
                             }) = result
@@ -3737,11 +3843,28 @@ impl EditorData {
                             } else {
                                 item.item.clone()
                             };
+                        // PHPantom 1.0.0's resolve can return a class row
+                        // with the WRONG symbol's identity and stripped
+                        // edits; merge_resolved_item keeps the listed
+                        // identity for those rows and adopts the resolved
+                        // item for every other row (the gate re-checks the
+                        // merged edits before apply).
+                        let item =
+                            crate::completion::merge_resolved_item(&item.item, resolved);
                         send(item);
                     },
                 );
-            } else if let Err(err) = self.apply_completion_item(&item.item) {
-                tracing::error!("{:?}", err);
+            } else {
+                let item = if item.source
+                    == crate::completion_sources::CompletionSource::Lsp
+                {
+                    self.class_row_import_guard(&item.item)
+                } else {
+                    item.item.clone()
+                };
+                if let Err(err) = self.apply_completion_item(&item) {
+                    tracing::error!("{:?}", err);
+                }
             }
         }
     }
@@ -4318,6 +4441,17 @@ impl EditorData {
                 .as_ref()
                 .and_then(|(request, _)| request.context.clone());
             completion.request_id += 1;
+            // One snapshot covers every item this session can serve. Items
+            // are cached per input in input_items; both maps are cleared
+            // right here when a session starts, and late responses from an
+            // older session are dropped by request_id in receive(). Every
+            // request of a session goes out at a rev at or after this
+            // snapshot's rev, so "text above the cursor line unchanged
+            // since session start" implies "unchanged since any request of
+            // the session": one snapshot is enough, no per-item snapshots.
+            completion.session_snapshot = Some(doc.buffer.with_untracked(|buffer| {
+                crate::completion::RevSnapshot::capture(buffer, offset)
+            }));
             let start_pos = doc
                 .buffer
                 .with_untracked(|buffer| buffer.offset_to_position(start_offset));
@@ -4694,6 +4828,11 @@ impl EditorData {
             completion.input_items.clear();
             completion.local_items = locals;
             completion.request_id += 1;
+            // Same invariant as the main-session capture above: one
+            // snapshot covers every item this session can serve.
+            completion.session_snapshot = Some(source.buffer.with_untracked(|buffer| {
+                crate::completion::RevSnapshot::capture(buffer, offset)
+            }));
             completion.request(
                 self.id(),
                 &self.common.proxy,
@@ -4716,6 +4855,26 @@ impl EditorData {
             completion.status != CompletionStatus::Inactive
                 && !completion.filtered_items.is_empty()
         })
+    }
+
+    /// Apply-time post-condition for server class rows: the inserted name
+    /// must resolve to the row's class in the CURRENT buffer. Thin wrapper
+    /// over completion::guard_class_item, which owns the logic and the
+    /// item-level tests. Blade/projected sessions are skipped there and
+    /// stay UNGUARDED (recorded limitation: the race and the resolve bug
+    /// can still bite inside @php blocks).
+    fn class_row_import_guard(&self, item: &CompletionItem) -> CompletionItem {
+        let projected = self.doc().projection.get_untracked().is_some();
+        let buffer = self
+            .doc()
+            .buffer
+            .with_untracked(|buffer| buffer.to_string());
+        crate::completion::guard_class_item(
+            item,
+            crate::completion_sources::CompletionSource::Lsp,
+            projected,
+            &buffer,
+        )
     }
 
     pub(crate) fn apply_completion_item(
@@ -4953,6 +5112,20 @@ impl EditorData {
         let end_offset = buffer.next_code_boundary(offset);
         let selection = Selection::region(start_offset, end_offset);
 
+        // Servers such as PHPantom send `insertText` with a snippet format and
+        // no textEdit (`make()$0`). Expand it like the textEdit path does
+        // instead of inserting the tabstops as text.
+        if text_format == lsp_types::InsertTextFormat::SNIPPET {
+            if let Some(snippet) = item.insert_text.as_deref() {
+                self.completion_apply_snippet(
+                    snippet,
+                    &selection,
+                    additional_edit,
+                    start_offset,
+                )?;
+                return Ok(());
+            }
+        }
         self.do_edit(
             &selection,
             &[

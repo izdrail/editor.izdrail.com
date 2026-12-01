@@ -29,6 +29,7 @@ use floem::{
 };
 use im::HashMap;
 use indexmap::IndexMap;
+#[allow(unused_imports)]
 use itertools::Itertools;
 use lapce_core::{
     command::FocusCommand, cursor::CursorAffinity, directory::Directory,
@@ -2557,7 +2558,7 @@ impl WindowTabData {
                         .update_document_completion(&editor_data, cursor_offset);
                 }
             }
-            CoreNotification::PublishDiagnostics { diagnostics } => {
+            CoreNotification::PublishDiagnostics { diagnostics, source } => {
                 let path = path_from_url(&diagnostics.uri);
                 if let Some(version) = diagnostics.version {
                     if self.main_split.docs.with_untracked(|docs| {
@@ -2568,11 +2569,15 @@ impl WindowTabData {
                         return;
                     }
                 }
-                let diagnostics: im::Vector<Diagnostic> = diagnostics
-                    .diagnostics
-                    .clone()
+                // One slot per server: an empty publish clears only that
+                // server's diagnostics, and servers never overwrite each other.
+                let diagnostics: im::Vector<Diagnostic> =
+                    crate::diagnostic_merge::publish(
+                        &path,
+                        source.clone().unwrap_or_default(),
+                        diagnostics.diagnostics.clone(),
+                    )
                     .into_iter()
-                    .sorted_by_key(|d| d.range.start)
                     .collect();
 
                 self.main_split

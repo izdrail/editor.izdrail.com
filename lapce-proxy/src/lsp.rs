@@ -153,6 +153,7 @@ impl Client {
                                 reader_core.notification(
                                     CoreNotification::PublishDiagnostics {
                                         diagnostics,
+                                        source: Some(name.clone()),
                                     },
                                 );
                             }
@@ -417,7 +418,8 @@ fn detect_laravel(root: Option<&Path>) -> (bool, Option<PathBuf>) {
 /// single files (rust-analyzer, gopls, the npm-managed servers, ...) are
 /// deliberately not listed.
 fn workspace_dependent(server: &registry::Server) -> bool {
-    server.command == "phpactor" && server.packages.is_empty()
+    (server.command == "phpactor" || server.command == registry::PHPANTOM_COMMAND)
+        && server.packages.is_empty()
 }
 
 pub enum Job {
@@ -437,27 +439,97 @@ pub enum Job {
         item: Value,
         callback: Box<dyn FnOnce(std::result::Result<Value, RpcError>) + Send>,
     },
+    /// Settings-UI control of one registry server: `status`, `enable`,
+    /// `disable` or `restart`. Enable/disable persist to the global
+    /// language-servers.toml, stop servers that are no longer the selected
+    /// provider (clearing their diagnostics) and re-sync open documents so the
+    /// next provider starts. Answers with the resulting provider status.
+    Control {
+        action: String,
+        name: String,
+        callback: Box<
+            dyn FnOnce(
+                    std::result::Result<
+                        lapce_rpc::proxy::LspProviderStatus,
+                        String,
+                    >,
+                ) + Send,
+        >,
+    },
+    /// A managed PHPantom install (download + verify + write) finished off
+    /// the manager thread.
+    PhpantomInstalled {
+        name: String,
+        result: std::result::Result<(), String>,
+    },
     Shutdown,
+}
+/// Guarantees a PhpantomInstalled reply even when the install thread
+/// panics: drop sends the Err unless the thread disarmed the guard by
+/// sending its result first.
+struct InstallReply {
+    reply: Option<crossbeam_channel::Sender<Job>>,
+    name: String,
+}
+impl Drop for InstallReply {
+    fn drop(&mut self) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(Job::PhpantomInstalled {
+                name: self.name.clone(),
+                result: Err(
+                    "install thread ended without reporting (panic)".to_string(),
+                ),
+            });
+        }
+    }
+}
+/// Where `enable`/`disable` persist to and reload from. `None` (tests built
+/// with `with_registry`) keeps the change in memory only.
+#[derive(Clone, Copy)]
+struct Store {
+    load: fn() -> Result<registry::Registry>,
+    save: fn(&str, bool) -> Result<()>,
 }
 pub struct Manager {
     sender: crossbeam_channel::Sender<Job>,
 }
 impl Manager {
     pub fn new(root: Option<PathBuf>, core: CoreRpcHandler) -> Self {
-        Self::with_registry(root, core, registry::Registry::load())
+        Self::spawn(
+            root,
+            core,
+            registry::Registry::load(),
+            Some(Store {
+                load: registry::Registry::load,
+                save: registry::set_server_enabled,
+            }),
+        )
     }
     pub(crate) fn with_registry(
         root: Option<PathBuf>,
         core: CoreRpcHandler,
         registry: Result<registry::Registry>,
     ) -> Self {
+        Self::spawn(root, core, registry, None)
+    }
+    fn spawn(
+        root: Option<PathBuf>,
+        core: CoreRpcHandler,
+        registry: Result<registry::Registry>,
+        store: Option<Store>,
+    ) -> Self {
         let (sender, receiver) = crossbeam_channel::unbounded();
+        let resync = sender.clone();
         std::thread::spawn(move || {
+            let mut registry = registry;
+            let mut last_errors: HashMap<String, String> = HashMap::new();
             let mut clients: HashMap<String, Arc<Client>> = HashMap::new();
             let mut failed: HashMap<String, (Instant, u32)> = HashMap::new();
             let mut missing: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             let mut no_workspace_notified: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut installing: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
             let mut laravel_probe: Option<(Instant, bool, Option<PathBuf>)> = None;
             let mut documents: HashMap<PathBuf, crate::buffer::Buffer> =
@@ -478,6 +550,199 @@ impl Manager {
                                     Err(error("Language server no longer available"))
                                 }),
                         );
+                        continue;
+                    }
+                    Job::Control {
+                        action,
+                        name,
+                        callback,
+                    } => {
+                        let laravel =
+                            laravel_probe.as_ref().is_some_and(|probe| probe.1);
+                        let changed = action != "status";
+                        let outcome: std::result::Result<(), String> =
+                            match action.as_str() {
+                                "status" | "restart" => Ok(()),
+                                "enable" | "disable" => {
+                                    let enabled = action == "enable";
+                                    let next = match &store {
+                                        Some(store) => (store.save)(&name, enabled)
+                                            .and_then(|()| (store.load)())
+                                            .map_err(|e| e.to_string()),
+                                        None => match registry.as_ref() {
+                                            Ok(current)
+                                                if current
+                                                    .servers
+                                                    .contains_key(&name) =>
+                                            {
+                                                let mut next = current.clone();
+                                                if let Some(server) =
+                                                    next.servers.get_mut(&name)
+                                                {
+                                                    server.enabled = enabled;
+                                                }
+                                                Ok(next)
+                                            }
+                                            Ok(_) => Err(format!(
+                                                "Unknown language server {name}"
+                                            )),
+                                            Err(error) => Err(error.to_string()),
+                                        },
+                                    };
+                                    next.map(|next| {
+                                        registry = Ok(next);
+                                    })
+                                }
+                                other => Err(format!(
+                                    "Unknown language server action {other}"
+                                )),
+                            };
+                        if outcome.is_ok() && changed {
+                            failed.remove(&name);
+                            missing.remove(&name);
+                            no_workspace_notified.remove(&name);
+                            last_errors.remove(&name);
+                            if let Ok(current) = registry.as_ref() {
+                                // Stop every client that is no longer the
+                                // selected provider for its languages (and the
+                                // one being restarted).
+                                let mut doomed = Vec::new();
+                                for client_name in clients.keys() {
+                                    let wanted = current
+                                        .servers
+                                        .get(client_name)
+                                        .is_some_and(|server| {
+                                            server.languages.iter().any(|language| {
+                                                current
+                                                    .server(language, laravel)
+                                                    .is_some_and(|(selected, _)| {
+                                                        &selected == client_name
+                                                    })
+                                            })
+                                        });
+                                    if !wanted
+                                        || (action == "restart"
+                                            && *client_name == name)
+                                    {
+                                        doomed.push(client_name.clone());
+                                    }
+                                }
+                                let mut languages: Vec<String> = current
+                                    .servers
+                                    .get(&name)
+                                    .map(|server| server.languages.clone())
+                                    .unwrap_or_default();
+                                for stopped in doomed {
+                                    if let Some(client) = clients.remove(&stopped) {
+                                        if let Some(server) =
+                                            current.servers.get(&stopped)
+                                        {
+                                            languages
+                                                .extend(server.languages.clone());
+                                            for open in
+                                                documents.values().filter(|open| {
+                                                    server.languages.iter().any(
+                                                        |language| {
+                                                            language
+                                                                == open.language_id
+                                                        },
+                                                    )
+                                                })
+                                            {
+                                                if let Ok(uri) =
+                                                    Url::from_file_path(&open.path)
+                                                {
+                                                    core.notification(
+                                                        CoreNotification::PublishDiagnostics {
+                                                            diagnostics: lsp_types::PublishDiagnosticsParams::new(
+                                                                uri,
+                                                                vec![],
+                                                                None,
+                                                            ),
+                                                            source: Some(stopped.clone()),
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        client.shutdown();
+                                    }
+                                    failed.remove(&stopped);
+                                    missing.remove(&stopped);
+                                    last_errors.remove(&stopped);
+                                }
+                                // Re-open the affected documents so the
+                                // now-selected provider starts and serves them.
+                                for open in documents.values().filter(|open| {
+                                    languages
+                                        .iter()
+                                        .any(|language| language == open.language_id)
+                                }) {
+                                    let _ = resync.send(Job::Sync(open.clone()));
+                                }
+                            }
+                        }
+                        callback(outcome.map(|()| {
+                            provider_status(
+                                &registry,
+                                &name,
+                                laravel,
+                                &clients,
+                                &failed,
+                                &missing,
+                                &last_errors,
+                            )
+                        }));
+                        continue;
+                    }
+                    Job::PhpantomInstalled { name, result } => {
+                        installing.remove(&name);
+                        match result {
+                            Ok(()) => {
+                                failed.remove(&name);
+                                // Retry the start for every open document
+                                // this server serves.
+                                let languages = registry
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(|registry| {
+                                        registry.servers.get(&name).map(
+                                            |server| server.languages.clone(),
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                for open in documents.values().filter(|open| {
+                                    languages
+                                        .iter()
+                                        .any(|language| language == &open.language_id)
+                                }) {
+                                    let _ = resync.send(Job::Sync(open.clone()));
+                                }
+                            }
+                            Err(error) => {
+                                let failures = failed
+                                    .get(&name)
+                                    .map(|(_, count)| *count)
+                                    .unwrap_or(0)
+                                    + 1;
+                                failed.insert(
+                                    name.clone(),
+                                    (Instant::now(), failures),
+                                );
+                                last_errors.insert(name.clone(), error.clone());
+                                core.notification(CoreNotification::ShowMessage {
+                                    title: "Language server".into(),
+                                    message: lsp_types::ShowMessageParams {
+                                        typ: lsp_types::MessageType::ERROR,
+                                        message: start_failure_message(
+                                            &name,
+                                            &anyhow::anyhow!(error),
+                                            failures,
+                                        ),
+                                    },
+                                });
+                            }
+                        }
                         continue;
                     }
                     Job::Shutdown => {
@@ -547,7 +812,7 @@ impl Manager {
                                 message: lsp_types::ShowMessageParams {
                                     typ: lsp_types::MessageType::INFO,
                                     message: format!(
-                                        "{name}: open a folder to enable PHP language features; phpactor uses the opened folder as its project root and is not started for single files"
+                                        "{name}: open a folder to enable PHP language features; the PHP language server uses the opened folder as its project root and is not started for single files"
                                     ),
                                 },
                             });
@@ -577,6 +842,13 @@ impl Manager {
                         if registry.is_missing(&server) {
                             // Not installed and not auto-installable: stay quiet
                             // instead of popping an error on every startup.
+                            last_errors.insert(
+                                name.clone(),
+                                format!(
+                                    "{name} language server is not installed ({} not found)",
+                                    server.command
+                                ),
+                            );
                             if missing.insert(name.clone()) {
                                 tracing::info!(
                                     server = %name,
@@ -588,6 +860,55 @@ impl Manager {
                                 "{name} language server is not installed ({} not found on PATH)",
                                 server.command
                             );
+                        }
+                        if registry::is_phpantom_default(&server)
+                            && registry.phpantom_needs_install()
+                        {
+                            // Install off this thread: a slow download must
+                            // not block every other language server.
+                            if installing.insert(name.clone()) {
+                                core.notification(CoreNotification::ShowMessage {
+                                    title: "Language server".into(),
+                                    message: lsp_types::ShowMessageParams {
+                                        typ: lsp_types::MessageType::INFO,
+                                        message: format!(
+                                            "Installing {name}: one-time download, verified against a pinned SHA-256 before it runs"
+                                        ),
+                                    },
+                                });
+                                let reply = resync.clone();
+                                let install_name = name.clone();
+                                std::thread::spawn(move || {
+                                    // A panic must still answer, or the
+                                    // manager keeps the name in `installing`
+                                    // forever and PHPantom never starts in
+                                    // this proxy.
+                                    let mut guard = InstallReply {
+                                        reply: Some(reply),
+                                        name: install_name,
+                                    };
+                                    let result =
+                                        registry::Registry::install_phpantom()
+                                            .map(|_| ())
+                                            .map_err(|error| error.to_string());
+                                    if let Some(reply) = guard.reply.take() {
+                                        let _ = reply.send(
+                                            Job::PhpantomInstalled {
+                                                name: guard.name.clone(),
+                                                result,
+                                            },
+                                        );
+                                    }
+                                });
+                            }
+                            // Not a failure: this bail leaves the start
+                            // closure as its Err, which only answers the
+                            // optional Request callback (Sync jobs carry
+                            // none). The failure counter and the error toast
+                            // live in the `match launch` Err arm below, which
+                            // this path never reaches, so the re-sync sent
+                            // when the install completes is not throttled.
+                            anyhow::bail!("{name} is being installed");
                         }
                         core.notification(CoreNotification::ShowMessage {
                             title: "Language server".into(),
@@ -621,6 +942,7 @@ impl Manager {
                                     + 1;
                                 failed
                                     .insert(name.clone(), (Instant::now(), failures));
+                                last_errors.insert(name.clone(), error.to_string());
                                 core.notification(CoreNotification::ShowMessage {
                                     title: "Language server".into(),
                                     message: lsp_types::ShowMessageParams {
@@ -634,6 +956,7 @@ impl Manager {
                             }
                         };
                         failed.remove(&name);
+                        last_errors.remove(&name);
                         {
                             let info = &client.server_info;
                             core.notification(CoreNotification::ShowMessage {
@@ -691,6 +1014,89 @@ impl Manager {
     pub fn send(&self, job: Job) {
         let _ = self.sender.send(job);
     }
+}
+
+/// Features a running server offers that the editor client also wires today
+/// (completion, hover, definition, pushed diagnostics). Never lists what the
+/// client cannot use, so the settings page does not over-promise.
+fn provider_features(_name: &str, capabilities: &Value) -> Vec<String> {
+    let has = |key: &str| {
+        capabilities
+            .get(key)
+            .is_some_and(|value| !value.is_null() && *value != Value::Bool(false))
+    };
+    let mut features = Vec::new();
+    if has("completionProvider") {
+        features.push("Code completion".to_string());
+    }
+    if has("definitionProvider") {
+        features.push("Go to definition".to_string());
+    }
+    if has("hoverProvider") {
+        features.push("Hover documentation".to_string());
+    }
+    if has("diagnosticProvider") {
+        features.push("Diagnostics".to_string());
+    }
+    features
+}
+/// Snapshot of one registry server for the settings UI.
+fn provider_status(
+    registry: &Result<registry::Registry>,
+    name: &str,
+    laravel: bool,
+    clients: &HashMap<String, Arc<Client>>,
+    failed: &HashMap<String, (Instant, u32)>,
+    missing: &std::collections::HashSet<String>,
+    last_errors: &HashMap<String, String>,
+) -> lapce_rpc::proxy::LspProviderStatus {
+    let mut status = lapce_rpc::proxy::LspProviderStatus {
+        name: name.to_string(),
+        ..Default::default()
+    };
+    let registry = match registry {
+        Ok(registry) => registry,
+        Err(error) => {
+            status.state = "failed".into();
+            status.last_error = Some(error.to_string());
+            return status;
+        }
+    };
+    status.active_provider =
+        registry.server("php", laravel).map(|(selected, _)| selected);
+    let Some(server) = registry.servers.get(name) else {
+        status.state = "missing".into();
+        status.last_error = Some(format!("Unknown language server {name}"));
+        return status;
+    };
+    status.enabled = server.enabled && registry.enabled;
+    status.last_error = last_errors.get(name).cloned();
+    if !status.enabled {
+        status.state = "disabled".into();
+        return status;
+    }
+    if let Some(client) = clients.get(name).filter(|client| client.alive()) {
+        status.state = "running".into();
+        status.last_error = None;
+        status.server_name = client
+            .server_info
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        status.version = client
+            .server_info
+            .get("version")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        status.features = provider_features(name, &client.capabilities);
+    } else if failed.contains_key(name) {
+        status.state = "failed".into();
+    } else if missing.contains(name) {
+        status.state = "missing".into();
+    } else {
+        status.state = "stopped".into();
+    }
+    status
 }
 
 /// Consecutive language-server start failures after which the proxy gives
@@ -900,6 +1306,87 @@ mod tests {
         assert_eq!(value[0]["label"], "mock_completion");
     }
     #[test]
+    fn control_disable_hands_the_language_over_and_enable_restores_it() {
+        use lapce_rpc::buffer::BufferId;
+        let mock = || registry::Server {
+            languages: vec!["python".into()],
+            command: "python3".into(),
+            args: vec![
+                concat!(env!("CARGO_MANIFEST_DIR"), "/src/lsp/mock_server.py")
+                    .into(),
+            ],
+            ..registry::Server::default()
+        };
+        let registry = registry::Registry {
+            enabled: true,
+            auto_install: false,
+            phpactor_opt_in: true,
+            servers: HashMap::from([
+                (
+                    "first".into(),
+                    registry::Server {
+                        priority: 10,
+                        ..mock()
+                    },
+                ),
+                ("second".into(), mock()),
+            ]),
+        };
+        let root = tempfile::tempdir().unwrap();
+        let manager = Manager::with_registry(
+            Some(root.path().to_path_buf()),
+            CoreRpcHandler::new(),
+            Ok(registry),
+        );
+        let path = root.path().join("file.py");
+        std::fs::write(&path, "orig").unwrap();
+        let mut buffer = crate::buffer::Buffer::new(BufferId::next(), path);
+        buffer.language_id = "python";
+        manager.send(Job::Sync(buffer));
+        let control = |action: &str, name: &str| {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            manager.send(Job::Control {
+                action: action.into(),
+                name: name.into(),
+                callback: Box::new(move |result| {
+                    tx.send(result).unwrap();
+                }),
+            });
+            rx.recv_timeout(Duration::from_secs(15)).unwrap()
+        };
+        let first = control("status", "first").unwrap();
+        assert_eq!(first.state, "running");
+        assert!(first.features.iter().any(|f| f == "Code completion"));
+        // Disable: first stops, python goes to the next enabled provider.
+        let off = control("disable", "first").unwrap();
+        assert_eq!(off.state, "disabled");
+        assert!(!off.enabled);
+        let second = control("status", "second").unwrap();
+        assert_eq!(second.state, "running");
+        // Enable again: first is the provider and second is stopped.
+        let on = control("enable", "first").unwrap();
+        assert!(on.enabled);
+        assert_eq!(control("status", "first").unwrap().state, "running");
+        assert_eq!(control("status", "second").unwrap().state, "stopped");
+        // Restart keeps exactly one running client for the provider.
+        control("restart", "first").unwrap();
+        assert_eq!(control("status", "first").unwrap().state, "running");
+        // Bad requests are errors, never silent no-ops.
+        assert!(control("enable", "no-such-server").is_err());
+        assert!(control("explode", "first").is_err());
+    }
+    #[test]
+    fn provider_features_only_list_what_the_client_wires() {
+        let caps = json!({"completionProvider":{}, "renameProvider": true,
+            "hoverProvider": false, "definitionProvider": true});
+        assert_eq!(
+            provider_features("other", &caps),
+            vec!["Code completion", "Go to definition"]
+        );
+        let with_diag = json!({"diagnosticProvider": {}});
+        assert_eq!(provider_features("phpantom", &with_diag), vec!["Diagnostics"]);
+    }
+    #[test]
     fn phpactor_is_not_spawned_without_a_workspace() {
         use lapce_rpc::buffer::BufferId;
         let registry = || registry::Registry {
@@ -1051,14 +1538,13 @@ mod tests {
             if let Ok(lapce_rpc::core::CoreRpc::Notification(notification)) =
                 core.rx().recv_timeout(Duration::from_millis(100))
             {
-                if let CoreNotification::PublishDiagnostics { diagnostics } =
+                if let CoreNotification::PublishDiagnostics { diagnostics, .. } =
                     *notification
+                    && diagnostics.uri == uri
+                    && !diagnostics.diagnostics.is_empty()
                 {
-                    if diagnostics.uri == uri && !diagnostics.diagnostics.is_empty()
-                    {
-                        found = true;
-                        break;
-                    }
+                    found = true;
+                    break;
                 }
             }
         }
@@ -1130,7 +1616,7 @@ mod dispatch_tests {
                         ));
                         completion = true;
                     }
-                    CoreNotification::PublishDiagnostics { diagnostics: d } => {
+                    CoreNotification::PublishDiagnostics { diagnostics: d, .. } => {
                         assert_eq!(d.diagnostics[0].message, "mock diagnostic");
                         diagnostics = true;
                     }
