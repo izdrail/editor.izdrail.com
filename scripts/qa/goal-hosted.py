@@ -24,6 +24,7 @@ gui = Gui(sys.argv[1], sys.argv[2], ':97', 18763,
           fixture_args=['--act', '--delay', '1'])
 target = gui.project / 'example.txt'
 log = []
+applies = 0
 
 def note(message):
     log.append(message)
@@ -101,8 +102,8 @@ try:
 
     saved_round1 = False
     last_applied_disk = None
-    applies = 0
     ready_to_verify = False
+    ready_since = 0.0
     saw_unsaved_refusal = False
     saw_pending_refusal = False
     deadline = time.monotonic() + 420
@@ -162,13 +163,39 @@ try:
             time.sleep(2)
             gui.shot('saved')
             ready_to_verify = True
+            ready_since = time.monotonic()
             note(f'SAVED round {applies}, disk={target.read_text()!r}')
             continue
+        # Post-save Run verify click, three ways, in order. Whole-panel OCR can
+        # miss the pill, so after 10s waiting fall back to a crop of the goal
+        # card region, then to a position from the window geometry (the card
+        # scrolls, so this one is a last resort). The method used is logged.
+        method = None
         if 'verify:' in text and (ready_to_verify or not CONTROL):
+            try:
+                gui.click_phrase(path, 'run verify')
+                method = 'panel-ocr'
+            except RuntimeError:
+                method = None
+        if method is None and ready_to_verify and time.monotonic() - ready_since > 10:
+            g = gui.geometry()
+            right = int(g['X']) + int(g['WIDTH'])
+            bottom = int(g['Y']) + int(g['HEIGHT'])
+            try:
+                gui.click_phrase(path, 'run verify', region=(right - 300, bottom - 560, right, bottom - 300))
+                method = 'card-crop'
+            except RuntimeError:
+                gui.click_window(190, 344)
+                method = 'geometry'
+        if method:
             ready_to_verify = False
-            gui.click_phrase(path, 'run verify')
-            note('Run verify clicked, disk=' + repr(target.read_text()))
+            note(f'Run verify clicked via {method}, round {applies}, disk=' + repr(target.read_text()))
             time.sleep(4)
+            reply = gui.shot(f'verify-reply-round{applies}')
+            g = gui.geometry()
+            right = int(g['X']) + int(g['WIDTH'])
+            bottom = int(g['Y']) + int(g['HEIGHT'])
+            note(f'VERIFY REPLY round {applies}: ' + gui.text(reply, (right - 380, bottom - 700, right, bottom - 180))[:400])
     final = gui.shot('final')
     if not done and 'goal done' not in gui.text(final):
         raise RuntimeError('Goal did not finish within the deadline')
@@ -176,7 +203,8 @@ try:
         raise RuntimeError('Final file content wrong: ' + repr(target.read_text()))
     if not CONTROL and not (saw_pending_refusal and saw_unsaved_refusal):
         raise RuntimeError(f'Refusals not observed: pending={saw_pending_refusal} unsaved={saw_unsaved_refusal}')
-    (gui.out / 'result.txt').write_text(('CONTROL (no early verify clicks): ' if CONTROL else '') + 'Scripted two-round /goal: pending and unsaved verify refusals, owner Apply and save, failed verify then passing verify, final file state checked on disk. Pixels need inspection.\n')
+    (gui.out / 'result.txt').write_text(('CONTROL (no early verify clicks): ' if CONTROL else '') + 'Scripted two-round /goal: pending and unsaved verify refusals, owner Apply and save, failed verify then passing verify, final file state checked on disk. Apply clicks: ' + str(applies) + '. Pixels need inspection.\n')
 finally:
+    log.append(f'SUMMARY apply_clicks={applies} (expected 2; more means a stale card re-triggered)')
     (gui.out / 'goal-log.txt').write_text('\n'.join(log) + '\n')
     gui.stop()
