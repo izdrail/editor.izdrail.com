@@ -4088,6 +4088,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 1.1.8+spec-1.1.0",
+ "toml_edit 0.20.2",
  "tracing 0.2.0",
  "tracing-appender",
  "tracing-log",
