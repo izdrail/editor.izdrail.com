@@ -3189,6 +3189,52 @@ mod accept_gate_tests {
     }
 
     #[test]
+    fn guard_item_logs_the_fix_at_info_level() {
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl Write for Capture {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // The Race11 anomaly row: edit-less, `Str` bound to Illuminate.
+        let mut item = psy_resolved_row();
+        item.data = Some(serde_json::json!({
+            "c": "", "m": "Psy\\Util\\Str", "k": "class",
+            "u": "file:///probe/PsyProbe.php"
+        }));
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::INFO)
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let guarded = tracing::dispatch::with_default(&dispatch, || {
+            guard_class_item(&item, CompletionSource::Lsp, false, PSY_BUFFER)
+        });
+        assert_eq!(
+            guarded.insert_text.as_deref(),
+            Some("\\\\Psy\\\\Util\\\\Str()$0")
+        );
+        let captured = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            captured.contains("completion class-row fix"),
+            "expected the info-level fix line, captured: {captured}"
+        );
+    }
+
+    #[test]
     fn guard_item_skips_non_lsp_sources_projections_and_non_class_rows() {
         let mut bad = psy_listed_row();
         bad.insert_text = Some("Str()$0".to_string());
