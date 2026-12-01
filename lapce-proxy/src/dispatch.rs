@@ -374,13 +374,20 @@ impl ProxyHandler for Dispatcher {
                     serde_json::json!({"position": position}),
                     move |result| {
                         if let Ok((plugin_id, value)) = result {
-                            if let Ok(Some(resp)) =
-                                serde_json::from_value::<
-                                    Option<lsp_types::SignatureHelp>,
-                                >(value)
+                            // A null answer means "no signature here": send an
+                            // empty one so the app hides a popup it is showing.
+                            if let Ok(resp) = serde_json::from_value::<
+                                Option<lsp_types::SignatureHelp>,
+                            >(value)
                             {
                                 core.signature_help_response(
-                                    request_id, resp, plugin_id,
+                                    request_id,
+                                    resp.unwrap_or(lsp_types::SignatureHelp {
+                                        signatures: Vec::new(),
+                                        active_signature: None,
+                                        active_parameter: None,
+                                    }),
+                                    plugin_id,
                                 );
                             }
                         }

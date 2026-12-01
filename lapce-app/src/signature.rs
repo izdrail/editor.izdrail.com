@@ -1,0 +1,355 @@
+//! Signature help state and the pure text logic behind the parameter popup.
+//!
+//! The proxy already forwards `textDocument/signatureHelp` answers as
+//! `CoreNotification::SignatureHelpResponse`. This module holds what the app
+//! does with one: decide whether it is still current, and turn it into a label
+//! with the active parameter marked. The popup view and the trigger live
+//! elsewhere and read this state.
+
+use std::ops::Range;
+
+use floem::{
+    peniko::kurbo::Rect,
+    reactive::{RwSignal, Scope, SignalGet, SignalUpdate},
+    views::editor::id::EditorId,
+};
+use lsp_types::{ParameterLabel, SignatureHelp, SignatureInformation};
+
+/// What the popup shows: one signature label and the byte range of the active
+/// parameter inside it, when the server named one that can be located.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignatureView {
+    pub label: String,
+    pub active_parameter: Option<Range<usize>>,
+    /// 0-based index of the signature shown, and how many the server sent.
+    pub index: usize,
+    pub count: usize,
+}
+
+#[derive(Clone)]
+pub struct SignatureData {
+    pub active: RwSignal<bool>,
+    pub offset: RwSignal<usize>,
+    pub editor_id: RwSignal<EditorId>,
+    pub view: RwSignal<Option<SignatureView>>,
+    pub layout_rect: RwSignal<Rect>,
+    /// Id of the newest signature request issued. A response carrying any
+    /// other id is stale and must not replace what is shown.
+    pub request_id: RwSignal<usize>,
+    /// Editor and caret offset the newest request was issued for; a response
+    /// is shown at these, not at wherever the caret is by the time it arrives.
+    pub request_editor: RwSignal<EditorId>,
+    pub request_offset: RwSignal<usize>,
+}
+
+impl SignatureData {
+    pub fn new(cx: Scope) -> Self {
+        Self {
+            active: cx.create_rw_signal(false),
+            offset: cx.create_rw_signal(0),
+            editor_id: cx.create_rw_signal(EditorId::next()),
+            view: cx.create_rw_signal(None),
+            layout_rect: cx.create_rw_signal(Rect::ZERO),
+            request_id: cx.create_rw_signal(0),
+            request_editor: cx.create_rw_signal(EditorId::next()),
+            request_offset: cx.create_rw_signal(0),
+        }
+    }
+
+    /// Issue the id for a new request, superseding every one in flight, and
+    /// remember where it was asked.
+    pub fn next_request_id(&self, editor_id: EditorId, offset: usize) -> usize {
+        let id = self.request_id.get_untracked() + 1;
+        self.request_id.set(id);
+        self.request_editor.set(editor_id);
+        self.request_offset.set(offset);
+        id
+    }
+
+    /// Hide the popup and reject late responses from before this call.
+    pub fn dismiss(&self) {
+        self.active.set(false);
+        self.view.set(None);
+        self.request_id.update(|id| *id += 1);
+    }
+
+    /// Apply a server answer. Returns whether it was shown. Only the newest
+    /// request's answer is accepted, and an answer with no usable signature
+    /// hides the popup instead of leaving the old one up.
+    pub fn receive(&self, request_id: usize, help: &SignatureHelp) -> bool {
+        if request_id != self.request_id.get_untracked() {
+            return false;
+        }
+        let editor_id = self.request_editor.get_untracked();
+        let offset = self.request_offset.get_untracked();
+        match signature_view(help) {
+            Some(view) => {
+                self.view.set(Some(view));
+                self.offset.set(offset);
+                self.editor_id.set(editor_id);
+                self.active.set(true);
+                true
+            }
+            None => {
+                self.active.set(false);
+                self.view.set(None);
+                false
+            }
+        }
+    }
+}
+
+/// Convert a UTF-16 code unit offset into a byte offset in `text`, the unit LSP
+/// uses for `ParameterLabel::LabelOffsets`. An offset inside a surrogate pair
+/// or past the end is refused rather than clamped.
+fn utf16_to_byte(text: &str, offset: u32) -> Option<usize> {
+    let mut units = 0u32;
+    for (byte, ch) in text.char_indices() {
+        if units == offset {
+            return Some(byte);
+        }
+        if units > offset {
+            return None;
+        }
+        units += ch.len_utf16() as u32;
+    }
+    (units == offset).then_some(text.len())
+}
+
+fn parameter_range(
+    signature: &SignatureInformation,
+    index: usize,
+) -> Option<Range<usize>> {
+    let parameter = signature.parameters.as_ref()?.get(index)?;
+    match &parameter.label {
+        ParameterLabel::Simple(name) => {
+            if name.is_empty() {
+                return None;
+            }
+            let start = signature.label.find(name.as_str())?;
+            Some(start..start + name.len())
+        }
+        ParameterLabel::LabelOffsets([start, end]) => {
+            let start = utf16_to_byte(&signature.label, *start)?;
+            let end = utf16_to_byte(&signature.label, *end)?;
+            (start < end).then_some(start..end)
+        }
+    }
+}
+
+/// Pick the signature and active parameter the way the LSP spec orders them:
+/// the signature's own `active_parameter` beats the response-level one, and an
+/// out-of-range `active_signature` falls back to the first signature.
+pub fn signature_view(help: &SignatureHelp) -> Option<SignatureView> {
+    let count = help.signatures.len();
+    if count == 0 {
+        return None;
+    }
+    let index = help
+        .active_signature
+        .map(|index| index as usize)
+        .filter(|index| *index < count)
+        .unwrap_or(0);
+    let signature = &help.signatures[index];
+    if signature.label.is_empty() {
+        return None;
+    }
+    let active = signature
+        .active_parameter
+        .or(help.active_parameter)
+        .map(|parameter| parameter as usize);
+    Some(SignatureView {
+        label: signature.label.clone(),
+        active_parameter: active.and_then(|n| parameter_range(signature, n)),
+        index,
+        count,
+    })
+}
+
+/// Whether typing `ch` should ask for signature help.
+pub fn is_trigger_char(ch: char) -> bool {
+    matches!(ch, '(' | ',')
+}
+
+#[cfg(test)]
+mod tests {
+    use floem::reactive::{Scope, SignalGet};
+    use lsp_types::{ParameterInformation, ParameterLabel, SignatureInformation};
+
+    use super::*;
+
+    fn signature(
+        label: &str,
+        parameters: Vec<ParameterLabel>,
+        active: Option<u32>,
+    ) -> SignatureInformation {
+        SignatureInformation {
+            label: label.to_string(),
+            documentation: None,
+            parameters: Some(
+                parameters
+                    .into_iter()
+                    .map(|label| ParameterInformation {
+                        label,
+                        documentation: None,
+                    })
+                    .collect(),
+            ),
+            active_parameter: active,
+        }
+    }
+
+    fn help(
+        signatures: Vec<SignatureInformation>,
+        active_signature: Option<u32>,
+        active_parameter: Option<u32>,
+    ) -> SignatureHelp {
+        SignatureHelp {
+            signatures,
+            active_signature,
+            active_parameter,
+        }
+    }
+
+    #[test]
+    fn simple_label_marks_the_named_parameter() {
+        let sig = signature(
+            "fn add(a: i32, b: i32)",
+            vec![
+                ParameterLabel::Simple("a: i32".into()),
+                ParameterLabel::Simple("b: i32".into()),
+            ],
+            None,
+        );
+        let view = signature_view(&help(vec![sig], None, Some(1))).unwrap();
+        assert_eq!(&view.label[view.active_parameter.clone().unwrap()], "b: i32");
+        assert_eq!((view.index, view.count), (0, 1));
+    }
+
+    #[test]
+    fn offsets_are_utf16_not_bytes() {
+        // "é" is 2 bytes but 1 UTF-16 unit, "😀" is 4 bytes and 2 units.
+        let label = "f(é: int, 😀: int)";
+        let units: Vec<u16> = label.encode_utf16().collect();
+        let start = units.iter().position(|u| *u == 0xD83D).unwrap() as u32;
+        let end = start + 2 + ": int".len() as u32;
+        let sig = signature(
+            label,
+            vec![
+                ParameterLabel::LabelOffsets([2, 8]),
+                ParameterLabel::LabelOffsets([start, end]),
+            ],
+            None,
+        );
+        let second = signature_view(&help(vec![sig.clone()], None, Some(1))).unwrap();
+        assert_eq!(&second.label[second.active_parameter.unwrap()], "😀: int");
+        let first = signature_view(&help(vec![sig], None, Some(0))).unwrap();
+        assert_eq!(&first.label[first.active_parameter.unwrap()], "é: int");
+    }
+
+    #[test]
+    fn offset_inside_a_surrogate_pair_is_refused() {
+        assert_eq!(utf16_to_byte("a😀b", 1), Some(1));
+        assert_eq!(utf16_to_byte("a😀b", 2), None);
+        assert_eq!(utf16_to_byte("a😀b", 3), Some(5));
+        assert_eq!(utf16_to_byte("ab", 5), None);
+    }
+
+    #[test]
+    fn signature_level_active_parameter_beats_response_level() {
+        let sig = signature(
+            "f(a, b)",
+            vec![
+                ParameterLabel::Simple("a".into()),
+                ParameterLabel::Simple("b".into()),
+            ],
+            Some(0),
+        );
+        let view = signature_view(&help(vec![sig], None, Some(1))).unwrap();
+        assert_eq!(&view.label[view.active_parameter.unwrap()], "a");
+    }
+
+    #[test]
+    fn out_of_range_values_degrade_without_panic() {
+        let sig = signature("f(a)", vec![ParameterLabel::Simple("a".into())], None);
+        let view =
+            signature_view(&help(vec![sig.clone()], Some(7), Some(9))).unwrap();
+        assert_eq!(view.index, 0);
+        assert_eq!(view.active_parameter, None);
+        // The label is still shown even though no parameter can be marked.
+        assert_eq!(view.label, "f(a)");
+        let missing = SignatureInformation {
+            parameters: None,
+            ..sig
+        };
+        assert_eq!(
+            signature_view(&help(vec![missing], None, Some(0)))
+                .unwrap()
+                .active_parameter,
+            None
+        );
+    }
+
+    #[test]
+    fn no_signatures_or_empty_label_shows_nothing() {
+        assert_eq!(signature_view(&help(vec![], None, None)), None);
+        let empty = signature("", vec![], None);
+        assert_eq!(signature_view(&help(vec![empty], None, None)), None);
+    }
+
+    #[test]
+    fn overload_selected_by_active_signature() {
+        let a = signature("f(a)", vec![ParameterLabel::Simple("a".into())], None);
+        let b = signature(
+            "f(a, b)",
+            vec![
+                ParameterLabel::Simple("a".into()),
+                ParameterLabel::Simple("b".into()),
+            ],
+            None,
+        );
+        let view = signature_view(&help(vec![a, b], Some(1), Some(1))).unwrap();
+        assert_eq!((view.index, view.count), (1, 2));
+        assert_eq!(&view.label[view.active_parameter.unwrap()], "b");
+    }
+
+    #[test]
+    fn trigger_characters() {
+        assert!(is_trigger_char('('));
+        assert!(is_trigger_char(','));
+        assert!(!is_trigger_char('a'));
+    }
+
+    #[test]
+    fn stale_response_is_dropped_and_empty_answer_hides_the_popup() {
+        let cx = Scope::new();
+        let data = SignatureData::new(cx);
+        let editor = EditorId::next();
+        let sig = signature("f(a)", vec![ParameterLabel::Simple("a".into())], None);
+        let answer = help(vec![sig], None, Some(0));
+        let first = data.next_request_id(editor, 3);
+        let second = data.next_request_id(editor, 3);
+        assert!(!data.receive(first, &answer));
+        assert!(!data.active.get_untracked());
+        assert!(data.receive(second, &answer));
+        assert!(data.active.get_untracked());
+        let third = data.next_request_id(editor, 3);
+        assert!(!data.receive(third, &help(vec![], None, None)));
+        assert!(!data.active.get_untracked());
+        assert_eq!(data.view.get_untracked(), None);
+        cx.dispose();
+    }
+
+    #[test]
+    fn dismiss_rejects_a_pending_response() {
+        let cx = Scope::new();
+        let data = SignatureData::new(cx);
+        let editor = EditorId::next();
+        let sig = signature("f(a)", vec![], None);
+        let pending = data.next_request_id(editor, 3);
+        data.dismiss();
+        assert!(!data.receive(pending, &help(vec![sig], None, None)));
+        assert!(!data.active.get_untracked());
+        cx.dispose();
+    }
+}

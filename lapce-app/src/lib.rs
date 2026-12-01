@@ -82,6 +82,7 @@ pub mod goal;
 pub mod history;
 pub mod hover;
 pub mod hover_help;
+pub mod signature;
 pub mod id;
 pub mod inertia_pages;
 pub mod inline_ai_edit;

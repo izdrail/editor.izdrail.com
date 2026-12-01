@@ -1153,10 +1153,20 @@ impl PluginCatalogRpcHandler {
             true,
             move |plugin_id, result| match result {
                 Ok(value) => {
-                    if let Ok(resp) = serde_json::from_value::<SignatureHelp>(value)
+                    if let Ok(resp) =
+                        serde_json::from_value::<Option<SignatureHelp>>(value)
                     {
-                        core_rpc
-                            .signature_help_response(request_id, resp, plugin_id);
+                        // null means "no signature here": send an empty one so
+                        // the app hides a popup it is showing.
+                        core_rpc.signature_help_response(
+                            request_id,
+                            resp.unwrap_or(SignatureHelp {
+                                signatures: Vec::new(),
+                                active_signature: None,
+                                active_parameter: None,
+                            }),
+                            plugin_id,
+                        );
                     }
                 }
                 Err(err) => {

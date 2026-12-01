@@ -143,6 +143,7 @@ pub struct CommonData {
     pub completion: RwSignal<CompletionData>,
     pub inline_completion: RwSignal<InlineCompletionData>,
     pub hover: HoverData,
+    pub signature: crate::signature::SignatureData,
     pub register: RwSignal<Register>,
     pub find: Find,
     pub workbench_size: RwSignal<Size>,
@@ -357,6 +358,7 @@ impl WindowTabData {
         let completion = cx.create_rw_signal(CompletionData::new(cx, config));
         let inline_completion = cx.create_rw_signal(InlineCompletionData::new(cx));
         let hover = HoverData::new(cx);
+        let signature = crate::signature::SignatureData::new(cx);
 
         let register = cx.create_rw_signal(Register::default());
         let view_id = cx.create_rw_signal(ViewId::new());
@@ -386,6 +388,7 @@ impl WindowTabData {
             completion,
             inline_completion,
             hover,
+            signature,
             register,
             find,
             internal_command,
@@ -2557,6 +2560,11 @@ impl WindowTabData {
                     completion
                         .update_document_completion(&editor_data, cursor_offset);
                 }
+            }
+            CoreNotification::SignatureHelpResponse {
+                request_id, resp, ..
+            } => {
+                self.common.signature.receive(*request_id, resp);
             }
             CoreNotification::PublishDiagnostics { diagnostics, source } => {
                 let path = path_from_url(&diagnostics.uri);
