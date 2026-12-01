@@ -140,6 +140,9 @@ try:
                         note('PENDING_REFUSAL seen')
                         break
                     time.sleep(1.5)
+                if not saw_pending_refusal:
+                    note('PENDING_REFUSAL not seen in 10s, frame '
+                         'verify-while-pending.png (last poll shot)')
                 path = gui.shot('after-refusal')
             applies += 1
             gui.shot(f'round-{applies}-before-apply')
@@ -164,6 +167,9 @@ try:
                             note('UNSAVED_REFUSAL seen')
                             break
                         time.sleep(1.5)
+                    if not saw_unsaved_refusal:
+                        note('UNSAVED_REFUSAL not seen in 10s, frame '
+                             'verify-while-unsaved.png (last poll shot)')
             after = target.read_text()
             note(f'DISK after Apply round {applies}: {after!r} (before: {disk!r})')
             if after != disk:
@@ -214,7 +220,13 @@ try:
     if target.read_text() != 'state: fixed\n':
         raise RuntimeError('Final file content wrong: ' + repr(target.read_text()))
     if not CONTROL and not (saw_pending_refusal and saw_unsaved_refusal):
-        raise RuntimeError(f'Refusals not observed: pending={saw_pending_refusal} unsaved={saw_unsaved_refusal}')
+        missing = []
+        if not saw_pending_refusal:
+            missing.append('pending (last poll frame verify-while-pending.png)')
+        if not saw_unsaved_refusal:
+            missing.append('unsaved (last poll frame verify-while-unsaved.png)')
+        raise RuntimeError('Refusals not observed in 10s polls: '
+                           + ', '.join(missing))
     (gui.out / 'result.txt').write_text(('CONTROL (no early verify clicks): ' if CONTROL else '') + 'Scripted two-round /goal: pending and unsaved verify refusals, owner Apply and save, failed verify then passing verify, final file state checked on disk. Apply clicks: ' + str(applies) + '. Pixels need inspection.\n')
 finally:
     log.append(f'SUMMARY apply_clicks={applies} (expected 2; more means a stale card re-triggered)')
