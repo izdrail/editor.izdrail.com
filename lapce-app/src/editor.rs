@@ -1213,6 +1213,7 @@ impl EditorData {
         mods: Modifiers,
     ) -> CommandExecuted {
         self.common.hover.active.set(false);
+        self.common.signature.dismiss();
         if movement.is_jump()
             && movement != &self.editor.last_movement.get_untracked()
         {
@@ -7489,6 +7490,38 @@ impl KeyPressFocus for EditorData {
         }
     }
 
+    /// Ask for signature help after typing "(" or ",", and drop the popup after
+    /// ")". Projection (excerpt) documents are skipped. The answer arrives as
+    /// `CoreNotification::SignatureHelpResponse` and is matched by request id.
+    fn update_signature_help(&self, typed: &str) {
+        let signature = self.common.signature.clone();
+        let mut chars = typed.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            return;
+        };
+        if c == ')' {
+            signature.dismiss();
+            return;
+        }
+        if !crate::signature::is_trigger_char(c) {
+            return;
+        }
+        let doc = self.doc();
+        if doc.projection.get_untracked().is_some() || !doc.loaded() {
+            return;
+        }
+        let Some(path) = doc.content.with_untracked(|content| content.path().cloned())
+        else {
+            return;
+        };
+        let offset = self.cursor().with_untracked(|cursor| cursor.offset());
+        let position = doc
+            .buffer
+            .with_untracked(|buffer| buffer.offset_to_position(offset));
+        let request_id = signature.next_request_id(self.id(), offset);
+        self.common.proxy.signature_help(request_id, path, position);
+    }
+
     fn receive_char(&self, c: &str) {
         if self.common.find.visual.get_untracked() && self.find_focus.get_untracked()
         {
@@ -7546,6 +7579,7 @@ impl KeyPressFocus for EditorData {
                 );
 
                 self.apply_deltas(&deltas);
+                self.update_signature_help(c);
             } else if let Some(direction) = self.inline_find.get_untracked() {
                 self.inline_find(direction.clone(), c);
                 self.last_inline_find.set(Some((direction, c.to_string())));

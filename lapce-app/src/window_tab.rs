@@ -2928,6 +2928,59 @@ impl WindowTabData {
         Some(Point::new(x, y))
     }
 
+    pub fn signature_origin(&self) -> Option<Point> {
+        if !self.common.signature.active.get_untracked() {
+            return None;
+        }
+
+        let editor_id = self.common.signature.editor_id.get_untracked();
+        let editor_data = self.main_split.editors.editor(editor_id)?;
+
+        let (window_origin, viewport, editor) = (
+            editor_data.window_origin(),
+            editor_data.viewport(),
+            &editor_data.editor,
+        );
+
+        // TODO(minor): affinity should be gotten from where the hover was started at.
+        let (point_above, point_below) = editor.points_of_offset(
+            self.common.signature.offset.get_untracked(),
+            CursorAffinity::Forward,
+        );
+
+        let window_origin =
+            window_origin.get() - self.common.window_origin.get().to_vec2();
+        let viewport = viewport.get();
+        let popup_size = self.common.signature.layout_rect.get().size();
+        let tab_size = self.layout_rect.get().size();
+
+        let mut origin = window_origin
+            + Vec2::new(
+                point_below.x - viewport.x0,
+                (point_above.y - viewport.y0) - popup_size.height,
+            );
+        if origin.y < 0.0 {
+            origin.y = window_origin.y + point_below.y - viewport.y0;
+        }
+        if origin.x + popup_size.width + 1.0 > tab_size.width {
+            origin.x = tab_size.width - popup_size.width - 1.0;
+        }
+        if origin.x <= 0.0 {
+            origin.x = 0.0;
+        }
+
+        // The below-the-cursor fallback can run past the tab bottom.
+        let (x, y) = crate::completion::clamp_popup_origin(
+            origin.x,
+            origin.y,
+            popup_size.width,
+            popup_size.height,
+            tab_size.width,
+            tab_size.height,
+        );
+        Some(Point::new(x, y))
+    }
+
     pub fn completion_origin(&self) -> Point {
         let completion = self.common.completion.get();
         if completion.status == CompletionStatus::Inactive {

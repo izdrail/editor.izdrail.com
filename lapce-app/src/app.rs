@@ -3268,6 +3268,53 @@ fn hover(window_tab_data: Rc<WindowTabData>) -> impl View {
     .debug_name("Hover Layer")
 }
 
+fn signature(window_tab_data: Rc<WindowTabData>) -> impl View {
+    let data = window_tab_data.common.signature.clone();
+    let config = window_tab_data.common.config;
+    let layout_rect = data.layout_rect;
+    let view = data.view;
+    let parts = move || {
+        view.get()
+            .map(|view| crate::signature::label_parts(&view))
+            .unwrap_or_default()
+    };
+
+    stack((
+        label(move || parts().0),
+        label(move || parts().1).style(|s| s.font_weight(Weight::BOLD)),
+        label(move || parts().2),
+    ))
+    .on_resize(move |rect| {
+        layout_rect.set(rect);
+    })
+    .on_event_stop(EventListener::PointerMove, |_| {})
+    .on_event_stop(EventListener::PointerDown, |_| {})
+    .style(move |s| {
+        let active = window_tab_data.common.signature.active.get();
+        if !active {
+            s.hide()
+        } else {
+            let config = config.get();
+            if let Some(origin) = window_tab_data.signature_origin() {
+                s.absolute()
+                    .margin_left(origin.x as f32)
+                    .margin_top(origin.y as f32)
+                    .padding_horiz(10.0)
+                    .padding_vert(5.0)
+                    .border(1.0)
+                    .border_radius(6.0)
+                    .border_color(config.color(LapceColor::LAPCE_BORDER))
+                    .background(config.color(LapceColor::PANEL_BACKGROUND))
+                    .box_shadow_blur(6.0)
+                    .box_shadow_color(config.color(LapceColor::LAPCE_DROPDOWN_SHADOW))
+            } else {
+                s.hide()
+            }
+        }
+    })
+    .debug_name("Signature Help Layer")
+}
+
 fn completion(window_tab_data: Rc<WindowTabData>) -> impl View {
     let completion_data = window_tab_data.common.completion;
     let active_editor = window_tab_data.main_split.active_editor;
@@ -3620,6 +3667,7 @@ fn window_tab(window_tab_data: Rc<WindowTabData>) -> impl View {
         .debug_name("Base Layer"),
         completion(window_tab_data.clone()),
         hover(window_tab_data.clone()),
+        signature(window_tab_data.clone()),
         code_action(window_tab_data.clone()),
         rename(window_tab_data.clone()),
         inline_ai_edit(window_tab_data.clone()),

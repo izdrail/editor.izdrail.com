@@ -166,6 +166,25 @@ pub fn signature_view(help: &SignatureHelp) -> Option<SignatureView> {
     })
 }
 
+/// The label split around the active parameter: text before it, the parameter,
+/// text after it. With no active parameter the whole label is the first part.
+pub fn label_parts(view: &SignatureView) -> (String, String, String) {
+    match &view.active_parameter {
+        Some(range)
+            if range.end <= view.label.len()
+                && view.label.is_char_boundary(range.start)
+                && view.label.is_char_boundary(range.end) =>
+        {
+            (
+                view.label[..range.start].to_string(),
+                view.label[range.clone()].to_string(),
+                view.label[range.end..].to_string(),
+            )
+        }
+        _ => (view.label.clone(), String::new(), String::new()),
+    }
+}
+
 /// Whether typing `ch` should ask for signature help.
 pub fn is_trigger_char(ch: char) -> bool {
     matches!(ch, '(' | ',')
@@ -311,6 +330,36 @@ mod tests {
         let view = signature_view(&help(vec![a, b], Some(1), Some(1))).unwrap();
         assert_eq!((view.index, view.count), (1, 2));
         assert_eq!(&view.label[view.active_parameter.unwrap()], "b");
+    }
+
+    #[test]
+    fn label_parts_split_around_the_active_parameter() {
+        let sig = signature(
+            "f(a, b)",
+            vec![
+                ParameterLabel::Simple("a".into()),
+                ParameterLabel::Simple("b".into()),
+            ],
+            None,
+        );
+        let view = signature_view(&help(vec![sig], None, Some(1))).unwrap();
+        assert_eq!(
+            label_parts(&view),
+            ("f(a, ".to_string(), "b".to_string(), ")".to_string())
+        );
+        let none = SignatureView {
+            active_parameter: None,
+            ..view.clone()
+        };
+        assert_eq!(
+            label_parts(&none),
+            ("f(a, b)".to_string(), String::new(), String::new())
+        );
+        let bad = SignatureView {
+            active_parameter: Some(3..99),
+            ..view
+        };
+        assert_eq!(label_parts(&bad).1, "");
     }
 
     #[test]
