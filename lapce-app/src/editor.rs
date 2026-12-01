@@ -7503,7 +7503,9 @@ impl KeyPressFocus for EditorData {
             signature.dismiss();
             return;
         }
-        if !crate::signature::is_trigger_char(c) {
+        if !crate::signature::is_trigger_char(c)
+            || !self.common.config.get_untracked().editor.show_signature
+        {
             return;
         }
         let doc = self.doc();
