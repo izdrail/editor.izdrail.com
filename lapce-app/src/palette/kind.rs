@@ -36,6 +36,7 @@ pub enum PaletteKind {
     Worktrees,
     RemoveWorktree,
     Walkthroughs,
+    RecentFiles,
     CssClasses,
     ViewUsages,
     LivewireUsages,
@@ -91,6 +92,7 @@ impl PaletteKind {
             | PaletteKind::Worktrees
             | PaletteKind::RemoveWorktree
             | PaletteKind::Walkthroughs
+            | PaletteKind::RecentFiles
             | PaletteKind::CssClasses
             | PaletteKind::ViewUsages
             | PaletteKind::LivewireUsages
@@ -198,6 +200,9 @@ impl PaletteKind {
             PaletteKind::Walkthroughs => {
                 Some(LapceWorkbenchCommand::PaletteWalkthroughs)
             }
+            PaletteKind::RecentFiles => {
+                Some(LapceWorkbenchCommand::PaletteRecentFiles)
+            }
             PaletteKind::CssClasses => {
                 Some(LapceWorkbenchCommand::PaletteCssClasses)
             }
@@ -272,6 +277,7 @@ impl PaletteKind {
             | PaletteKind::Worktrees
             | PaletteKind::RemoveWorktree
             | PaletteKind::Walkthroughs
+            | PaletteKind::RecentFiles
             | PaletteKind::CssClasses
             | PaletteKind::ViewUsages
             | PaletteKind::LivewireUsages

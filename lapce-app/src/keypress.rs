@@ -641,6 +641,12 @@ impl KeyPressData {
         if let Some(preset) = presets::selected(&config.core.keymap_preset) {
             loader.load_from_str(presets::COMPACT, is_modal)?;
             loader.load_from_str(preset, is_modal)?;
+            if let Some(overlay) = presets::os_overlay(
+                &config.core.keymap_preset,
+                std::env::consts::OS,
+            ) {
+                loader.load_from_str(overlay, is_modal)?;
+            }
         }
 
         if let Some(path) = Self::file() {

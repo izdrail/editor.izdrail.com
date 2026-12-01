@@ -478,6 +478,9 @@ impl PaletteData {
             PaletteKind::Walkthroughs => {
                 self.get_walkthroughs();
             }
+            PaletteKind::RecentFiles => {
+                self.get_recent_files();
+            }
             PaletteKind::CssClasses => {
                 self.set_route_items(crate::tw_usage_index::discover);
             }
@@ -1464,6 +1467,44 @@ impl PaletteData {
             );
             return;
         }
+        self.items.set(items.into_iter().collect());
+    }
+
+    /// Files that were active in an editor, most recent first, except the file
+    /// that is active right now, which goes last so Enter jumps to the previous
+    /// one, as in other IDEs.
+    fn get_recent_files(&self) {
+        let root = self.workspace.path.clone();
+        // `is_file` only sees the local disk: in an SSH/WSL workspace it would
+        // drop every entry, so the existence check is skipped there.
+        let local = self.workspace.kind.is_local();
+        let current = self.main_split.active_editor.get_untracked().and_then(
+            |editor| editor.doc().content.with_untracked(|c| c.path().cloned()),
+        );
+        let mut paths = self.main_split.recent_files.get_untracked();
+        if let Some(current) = current {
+            if let Some(index) = paths.iter().position(|path| path == &current) {
+                let current = paths.remove(index);
+                paths.push(current);
+            }
+        }
+        let items: Vec<PaletteItem> = paths
+            .into_iter()
+            .filter(|full_path| !local || full_path.is_file())
+            .map(|full_path| {
+                let path = root
+                    .as_ref()
+                    .and_then(|root| full_path.strip_prefix(root).ok())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| full_path.clone());
+                PaletteItem {
+                    filter_text: path.to_string_lossy().into_owned(),
+                    content: PaletteItemContent::File { path, full_path },
+                    score: 0,
+                    indices: Vec::new(),
+                }
+            })
+            .collect();
         self.items.set(items.into_iter().collect());
     }
 

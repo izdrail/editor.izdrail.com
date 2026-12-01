@@ -30,6 +30,21 @@ pub fn effective(configured: &str) -> &str {
 pub const COMPACT: &str =
     include_str!("../../../defaults/keymap-presets/compact.toml");
 
+/// Bindings that differ by operating system. PhpStorm's Recent Files is
+/// Cmd+E on macOS (Ctrl+E is line end there and must not be shadowed) and
+/// Ctrl+E elsewhere. Both default to toggle_code_glance, which this preset
+/// intentionally replaces on the same key.
+pub fn os_overlay(name: &str, os: &str) -> Option<&'static str> {
+    match (name, os) {
+        ("phpstorm", "macos") => Some(PHPSTORM_RECENT_FILES_MACOS),
+        ("phpstorm", _) => Some(PHPSTORM_RECENT_FILES_OTHER),
+        _ => None,
+    }
+}
+
+const PHPSTORM_RECENT_FILES_MACOS: &str = "[[keymaps]]\nkey = \"meta+e\"\ncommand = \"palette.recent_files\"\nmode = \"i\"\nwhen = \"editor_focus && !list_focus\"\n";
+const PHPSTORM_RECENT_FILES_OTHER: &str = "[[keymaps]]\nkey = \"ctrl+e\"\ncommand = \"palette.recent_files\"\nmode = \"i\"\nwhen = \"editor_focus && !list_focus\"\n";
+
 pub fn selected(name: &str) -> Option<&'static str> {
     match name {
         "lapce" => None,
@@ -85,6 +100,27 @@ mod tests {
         assert_eq!(effective("vsocde"), "compact-65");
         assert_eq!(effective(""), "compact-65");
         assert_eq!(describe("nope"), "");
+    }
+
+    #[test]
+    fn os_overlays_bind_recent_files_without_shadowing_macos_line_end() {
+        let commands = lapce_internal_commands();
+        for os in ["macos", "linux", "windows"] {
+            let overlay = os_overlay("phpstorm", os).unwrap();
+            let mut loader = KeyMapLoader::new();
+            loader.load_from_str(overlay, true).unwrap();
+            let (_, command_maps) = loader.finalize();
+            assert!(commands.contains_key("palette.recent_files"));
+            let maps = command_maps.get("palette.recent_files").unwrap();
+            assert_eq!(maps.len(), 1, "{os}");
+            let expected = if os == "macos" { "meta+e" } else { "ctrl+e" };
+            assert!(
+                overlay.contains(&format!("key = \"{expected}\"")),
+                "{os}"
+            );
+        }
+        assert_eq!(os_overlay("vscode", "macos"), None);
+        assert_eq!(os_overlay("lapce", "linux"), None);
     }
 
     #[test]

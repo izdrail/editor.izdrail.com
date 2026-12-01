@@ -412,6 +412,21 @@ impl WindowTabData {
         });
 
         let main_split = MainSplitData::new(cx, common.clone());
+        // Most-recently-used file list for the Recent Files palette: the file of
+        // the active editor, whenever the active editor or its document changes.
+        {
+            let active_editor = main_split.active_editor;
+            let recent_files = main_split.recent_files;
+            cx.create_effect(move |_| {
+                let Some(editor) = active_editor.get() else {
+                    return;
+                };
+                let path = editor.doc().content.with(|content| content.path().cloned());
+                if let Some(path) = path {
+                    recent_files.update(|recent| crate::main_split::push_recent_file(recent, path));
+                }
+            });
+        }
         let code_action =
             cx.create_rw_signal(CodeActionData::new(cx, common.clone()));
         let source_control =
@@ -1391,6 +1406,9 @@ impl WindowTabData {
             }
             PaletteWalkthroughs => {
                 self.palette.run(PaletteKind::Walkthroughs);
+            }
+            PaletteRecentFiles => {
+                self.palette.run(PaletteKind::RecentFiles);
             }
             PaletteCssClasses => {
                 self.palette.run(PaletteKind::CssClasses);

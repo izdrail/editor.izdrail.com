@@ -409,6 +409,8 @@ pub struct MainSplitData {
     pub find_editor: EditorData,
     pub replace_editor: EditorData,
     pub locations: RwSignal<im::Vector<EditorLocation>>,
+    /// Files that were active in an editor, most recent first.
+    pub recent_files: RwSignal<Vec<PathBuf>>,
     pub current_location: RwSignal<usize>,
     pub width: RwSignal<f64>,
     pub code_lens: RwSignal<CodeLensData>,
@@ -437,6 +439,7 @@ impl MainSplitData {
             cx.create_rw_signal(im::HashMap::new());
         let scratch_docs = cx.create_rw_signal(im::HashMap::new());
         let locations = cx.create_rw_signal(im::Vector::new());
+        let recent_files = cx.create_rw_signal(Vec::new());
         let references = cx.create_rw_signal(ReferencesRoot::default());
         let implementations = cx.create_rw_signal(
             crate::panel::implementation_view::ReferencesRoot::default(),
@@ -496,6 +499,7 @@ impl MainSplitData {
             replace_editor,
             diagnostics,
             locations,
+            recent_files,
             current_location,
             width: cx.create_rw_signal(0.0),
             code_lens: cx.create_rw_signal(CodeLensData::new(common.clone())),
@@ -3399,6 +3403,20 @@ pub enum TabCloseKind {
     CloseToRight,
 }
 
+/// Maximum files remembered for the Recent Files palette.
+const RECENT_FILES_CAP: usize = 50;
+
+/// Move `path` to the front of the most-recently-used list, without duplicates
+/// and capped at [`RECENT_FILES_CAP`].
+pub fn push_recent_file(recent: &mut Vec<PathBuf>, path: PathBuf) {
+    if recent.first() == Some(&path) {
+        return;
+    }
+    recent.retain(|existing| existing != &path);
+    recent.insert(0, path);
+    recent.truncate(RECENT_FILES_CAP);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3599,5 +3617,36 @@ fn scratch_number(name:&str)->Option<i32> {
     #[test] fn descriptive_restored_result_titles_do_not_crash_new_file() {
         for name in ["Diagnostics Excerpts (Preview)","Git Blame","Untitled-x","Untitled-99999999999999999999999999","Untitled--1",""] {assert_eq!(scratch_number(name),None);}
         assert_eq!(scratch_number("Untitled-12"),Some(12));
+    }
+}
+
+
+#[cfg(test)]
+mod recent_files_tests {
+    use std::path::PathBuf;
+
+    use super::{push_recent_file, RECENT_FILES_CAP};
+
+    #[test]
+    fn newest_first_without_duplicates() {
+        let mut recent = Vec::new();
+        for name in ["a", "b", "c", "a"] {
+            push_recent_file(&mut recent, PathBuf::from(name));
+        }
+        assert_eq!(
+            recent,
+            vec![PathBuf::from("a"), PathBuf::from("c"), PathBuf::from("b")]
+        );
+    }
+
+    #[test]
+    fn list_is_capped_and_drops_the_oldest() {
+        let mut recent = Vec::new();
+        for index in 0..RECENT_FILES_CAP + 5 {
+            push_recent_file(&mut recent, PathBuf::from(format!("f{index}")));
+        }
+        assert_eq!(recent.len(), RECENT_FILES_CAP);
+        assert_eq!(recent[0], PathBuf::from(format!("f{}", RECENT_FILES_CAP + 4)));
+        assert!(!recent.contains(&PathBuf::from("f0")));
     }
 }
