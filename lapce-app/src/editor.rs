@@ -6549,6 +6549,7 @@ impl EditorData {
                         LapceWorkbenchCommand::GoToImplementation,
                     )),
                     Some(CommandKind::Focus(FocusCommand::Rename)),
+                    Some(CommandKind::Focus(FocusCommand::FormatDocument)),
                     Some(CommandKind::Workbench(
                         LapceWorkbenchCommand::RunInTerminal,
                     )),

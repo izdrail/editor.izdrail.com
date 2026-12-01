@@ -5,6 +5,7 @@ pub mod cli;
 pub mod dap;
 pub mod dispatch;
 pub mod external_format;
+pub mod mago_format;
 pub mod lsp;
 pub mod php_debug;
 pub mod php;

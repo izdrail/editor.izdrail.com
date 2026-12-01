@@ -47,6 +47,12 @@ lapce-vsix        = { workspace = true }
 lapce-rpc         = { workspace = true }
 floem-editor-core = { workspace = true }
 
+# Built-in PHP formatter (mago_format.rs). Pinned: 1.51.0 declares rust-version
+# 1.97; later releases need 1.99+ (CI pins 1.98.0).
+mago-formatter    = "=1.51.0"
+mago-allocator    = "=1.51.0"
+mago-php-version  = "=1.51.0"
+
 # proxy specific dependencies
 
 walkdir      = "2.4.0"

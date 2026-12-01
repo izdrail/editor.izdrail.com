@@ -1516,7 +1516,7 @@ impl ProxyHandler for Dispatcher {
                                     &formatter, &path, &old,
                                 )
                                 .map(|new| {
-                                    crate::external_format::whole_document_edit(
+                                    crate::external_format::trimmed_edit(
                                         &old, new, end,
                                     )
                                 })
