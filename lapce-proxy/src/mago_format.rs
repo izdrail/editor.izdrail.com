@@ -24,6 +24,7 @@ use mago_formatter::{
     settings::{EndOfLine, FormatSettings},
 };
 use mago_php_version::PHPVersion;
+use mago_span::HasSpan;
 
 /// The Mago project file; optional, it only supplies formatter settings.
 pub const CONFIG_FILE: &str = "mago.toml";
@@ -41,8 +42,41 @@ pub fn format_php(source: &str, settings: FormatSettings) -> Result<String, Stri
             Cow::Borrowed(b"buffer.php"),
             Cow::Owned(source.as_bytes().to_vec()),
         )
-        .map_err(|error| format!("{error:?}"))?;
+        .map_err(|error| {
+            let (line, column) = line_column(source, error.span().start.offset as usize);
+            format!("{error} (line {line}, column {column})")
+        })?;
     String::from_utf8(formatted.to_vec()).map_err(|error| error.to_string())
+}
+
+/// 1-based line and column (in characters) of a byte `offset` in `source`.
+/// An offset past the end, or inside a character, is clamped.
+pub fn line_column(source: &str, offset: usize) -> (usize, usize) {
+    let mut end = offset.min(source.len());
+    while !source.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &source[..end];
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    (line, column)
+}
+
+/// Format the buffer text of `file` the way the default path does: settings from
+/// the nearest `mago.toml` (else defaults). `Err` is a message for the user,
+/// including the parse error's line and column. Blade templates are refused.
+pub fn format_buffer(file: &Path, text: &str) -> Result<String, String> {
+    if file.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".blade.php")) {
+        return Err("Blade templates are not PHP; Mago cannot format them.".into());
+    }
+    if file.extension().and_then(|e| e.to_str()) != Some("php") {
+        return Err("Mago formats .php files only.".into());
+    }
+    let settings = match project_root(file) {
+        Some(root) => settings_from_file(&root.join(CONFIG_FILE)),
+        None => FormatterPreset::Default.settings(),
+    };
+    format_php(text, settings)
 }
 
 /// Settings from the `[formatter]` table of the `mago.toml` text `config`, on top
@@ -179,6 +213,33 @@ mod tests {
         assert!(out.contains("\t$b = 1;"), "{out}");
         let spaces = format_php(src, default_settings()).unwrap();
         assert!(spaces.contains("    $b = 1;"), "{spaces}");
+    }
+
+    #[test]
+    fn line_column_counts_lines_and_chars() {
+        assert_eq!(line_column("abc", 0), (1, 1));
+        assert_eq!(line_column("ab\ncd", 4), (2, 2));
+        assert_eq!(line_column("é\nxé", 5), (2, 2));
+        assert_eq!(line_column("é", 1), (1, 1));
+        assert_eq!(line_column("ab", 99), (1, 3));
+    }
+
+    #[test]
+    fn format_buffer_reports_line_and_column_for_invalid_php() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.php");
+        let err = format_buffer(&file, "<?php\n\n$a = ;\n").unwrap_err();
+        assert!(err.contains("line 3"), "{err}");
+        assert!(err.contains("column"), "{err}");
+        let ok = format_buffer(&file, "<?php\n$x=[1,2,   3];\n").unwrap();
+        assert!(ok.contains("[1, 2, 3]"), "{ok}");
+    }
+
+    #[test]
+    fn format_buffer_refuses_blade_and_non_php() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(format_buffer(&dir.path().join("a.blade.php"), "<?php\n").is_err());
+        assert!(format_buffer(&dir.path().join("a.rs"), "<?php\n").is_err());
     }
 
     #[test]

@@ -1419,6 +1419,9 @@ impl WindowTabData {
             ToggleBookmark => {
                 self.toggle_bookmark();
             }
+            FormatDocumentWithMago => {
+                self.format_document_with_mago();
+            }
             PaletteTodoComments => {
                 self.palette.run(PaletteKind::TodoComments);
             }
@@ -3510,6 +3513,58 @@ impl WindowTabData {
             }
         }
         self.common.focus.set(Focus::Panel(kind));
+    }
+
+    /// "Format Document With Mago": formats the active PHP buffer (unsaved
+    /// edits included) with the built-in Mago formatter, whatever else is
+    /// configured. A parse error is shown with its line and column and the
+    /// buffer is left untouched; so is a buffer edited while Mago was working.
+    fn format_document_with_mago(&self) {
+        let messages = self.messages;
+        let toast = move |typ: lsp_types::MessageType, message: String| {
+            push_unique_message(
+                &messages,
+                "Format Document With Mago",
+                &ShowMessageParams { typ, message },
+            );
+        };
+        let Some(editor) = self.main_split.active_editor.get_untracked() else {
+            return toast(lsp_types::MessageType::WARNING, "Open a PHP file first.".into());
+        };
+        let doc = editor.doc();
+        let DocContent::File { path, .. } = doc.content.get_untracked() else {
+            return toast(lsp_types::MessageType::WARNING, "Open a PHP file first.".into());
+        };
+        let rev = doc.rev();
+        let send = {
+            let editor = editor.clone();
+            create_ext_action(self.scope, move |result: Result<ProxyResponse, String>| match result {
+                Ok(ProxyResponse::GetDocumentFormatting { edits }) => {
+                    if editor.doc().rev() != rev {
+                        toast(
+                            lsp_types::MessageType::WARNING,
+                            "The document changed while formatting; nothing was applied. Run it again.".into(),
+                        );
+                    } else {
+                        editor.do_text_edit(&edits);
+                    }
+                }
+                Ok(_) => {}
+                Err(message) => toast(lsp_types::MessageType::WARNING, message),
+            })
+        };
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let proxy = self.common.proxy.clone();
+        std::thread::spawn(move || {
+            proxy.format_document_with(path, "mago".into(), move |result| {
+                let _ = tx.send(result);
+            });
+            send(match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                Ok(Ok(response)) => Ok(response),
+                Ok(Err(err)) => Err(err.message),
+                Err(_) => Err("Mago did not answer in time.".into()),
+            });
+        });
     }
 
     /// "Organize PHP Imports": removes unused `use` lines and sorts the rest.

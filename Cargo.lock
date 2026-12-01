@@ -4145,6 +4145,7 @@ dependencies = [
  "mago-allocator",
  "mago-formatter",
  "mago-php-version",
+ "mago-span",
  "notify 5.2.0",
  "parking_lot",
  "polling",

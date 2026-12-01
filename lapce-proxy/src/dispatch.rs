@@ -1500,6 +1500,34 @@ impl ProxyHandler for Dispatcher {
                     },
                 );
             }
+            FormatDocumentWith { path, formatter } => {
+                // An explicit request: unlike format-on-save, a failure is
+                // reported to the user with its reason, never swallowed.
+                let snapshot = self.buffers.get(&path).map(|b| {
+                    (b.rope.to_string(), b.offset_to_position(b.len()))
+                });
+                let proxy_rpc = self.proxy_rpc.clone();
+                thread::spawn(move || {
+                    let result = if formatter != "mago" {
+                        Err(format!("Unknown formatter \"{formatter}\"."))
+                    } else {
+                        match snapshot {
+                            None => Err("The document is not open in the editor.".to_string()),
+                            Some((old, end)) => {
+                                crate::mago_format::format_buffer(&path, &old).map(|new| {
+                                    crate::external_format::trimmed_edit(&old, new, end)
+                                })
+                            }
+                        }
+                    };
+                    proxy_rpc.handle_response(
+                        id,
+                        result
+                            .map(|edits| ProxyResponse::GetDocumentFormatting { edits })
+                            .map_err(|message| RpcError { code: -32603, message }),
+                    );
+                });
+            }
             GetDocumentFormatting { path } => {
                 // A project that configures Prettier (config file plus a binary)
                 // formats through it; language servers and plugins are skipped.

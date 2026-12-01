@@ -52,6 +52,7 @@ floem-editor-core = { workspace = true }
 mago-formatter    = "=1.51.0"
 mago-allocator    = "=1.51.0"
 mago-php-version  = "=1.51.0"
+mago-span         = "=1.51.0"
 
 # proxy specific dependencies
 
