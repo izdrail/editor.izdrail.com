@@ -105,7 +105,7 @@ try:
     ready_to_verify = False
     saw_unsaved_refusal = False
     saw_pending_refusal = False
-    deadline = time.monotonic() + 240
+    deadline = time.monotonic() + 420
     done = False
     while time.monotonic() < deadline and not done:
         time.sleep(3)

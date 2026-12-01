@@ -116,8 +116,19 @@ class Gui:
         return dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
 
     def _tsv(self, image, box, psm):
-        from PIL import ImageOps, ImageStat
         left, top, right, bottom = box
+        bottom = min(bottom, image.height)
+        if bottom - top > 300:
+            # Tesseract returns nothing for a tall 3x upscaled strip once the red
+            # error card is on screen (run 46544248465 frames 22 and 68, whole
+            # panel reads as empty). Horizontal bands of <=260px read fine.
+            rows = []
+            band = top
+            while band < bottom:
+                rows += self._tsv(image, (left, band, right, min(bottom, band + 260)), psm)
+                band += 200
+            return rows
+        from PIL import ImageOps, ImageStat
         crop = image.crop((left, top, min(right, image.width), min(bottom, image.height))).convert('RGB')
         if ImageStat.Stat(crop.convert('L')).median[0] < 128:
             crop = ImageOps.invert(crop)
