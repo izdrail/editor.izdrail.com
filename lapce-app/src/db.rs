@@ -424,6 +424,13 @@ impl LapceDb {
         Ok(())
     }
 
+    /// The per-workspace bookmarks file (see `bookmarks.rs`).
+    pub fn bookmarks_file(&self, workspace: &LapceWorkspace) -> PathBuf {
+        self.workspace_folder
+            .join(workspace_folder_name(workspace))
+            .join("bookmarks.json")
+    }
+
     pub fn get_doc_info(
         &self,
         workspace: &LapceWorkspace,

@@ -411,6 +411,8 @@ pub struct MainSplitData {
     pub locations: RwSignal<im::Vector<EditorLocation>>,
     /// Files that were active in an editor, most recent first.
     pub recent_files: RwSignal<Vec<PathBuf>>,
+    /// Line bookmarks of this workspace, loaded at start and saved on toggle.
+    pub bookmarks: RwSignal<Vec<crate::bookmarks::Bookmark>>,
     pub current_location: RwSignal<usize>,
     pub width: RwSignal<f64>,
     pub code_lens: RwSignal<CodeLensData>,
@@ -440,6 +442,7 @@ impl MainSplitData {
         let scratch_docs = cx.create_rw_signal(im::HashMap::new());
         let locations = cx.create_rw_signal(im::Vector::new());
         let recent_files = cx.create_rw_signal(Vec::new());
+        let bookmarks = cx.create_rw_signal(Vec::new());
         let references = cx.create_rw_signal(ReferencesRoot::default());
         let implementations = cx.create_rw_signal(
             crate::panel::implementation_view::ReferencesRoot::default(),
@@ -500,6 +503,7 @@ impl MainSplitData {
             diagnostics,
             locations,
             recent_files,
+            bookmarks,
             current_location,
             width: cx.create_rw_signal(0.0),
             code_lens: cx.create_rw_signal(CodeLensData::new(common.clone())),

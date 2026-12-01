@@ -37,6 +37,7 @@ pub enum PaletteKind {
     RemoveWorktree,
     Walkthroughs,
     RecentFiles,
+    Bookmarks,
     TodoComments,
     CssClasses,
     ViewUsages,
@@ -94,6 +95,7 @@ impl PaletteKind {
             | PaletteKind::RemoveWorktree
             | PaletteKind::Walkthroughs
             | PaletteKind::RecentFiles
+            | PaletteKind::Bookmarks
             | PaletteKind::TodoComments
             | PaletteKind::CssClasses
             | PaletteKind::ViewUsages
@@ -205,6 +207,9 @@ impl PaletteKind {
             PaletteKind::RecentFiles => {
                 Some(LapceWorkbenchCommand::PaletteRecentFiles)
             }
+            PaletteKind::Bookmarks => {
+                Some(LapceWorkbenchCommand::PaletteBookmarks)
+            }
             PaletteKind::TodoComments => {
                 Some(LapceWorkbenchCommand::PaletteTodoComments)
             }
@@ -283,6 +288,7 @@ impl PaletteKind {
             | PaletteKind::RemoveWorktree
             | PaletteKind::Walkthroughs
             | PaletteKind::RecentFiles
+            | PaletteKind::Bookmarks
             | PaletteKind::TodoComments
             | PaletteKind::CssClasses
             | PaletteKind::ViewUsages

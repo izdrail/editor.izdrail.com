@@ -412,6 +412,9 @@ impl WindowTabData {
         });
 
         let main_split = MainSplitData::new(cx, common.clone());
+        main_split
+            .bookmarks
+            .set(crate::bookmarks::load(&db.bookmarks_file(&workspace)));
         // Most-recently-used file list for the Recent Files palette: the file of
         // the active editor, whenever the active editor or its document changes.
         {
@@ -1409,6 +1412,12 @@ impl WindowTabData {
             }
             PaletteRecentFiles => {
                 self.palette.run(PaletteKind::RecentFiles);
+            }
+            PaletteBookmarks => {
+                self.palette.run(PaletteKind::Bookmarks);
+            }
+            ToggleBookmark => {
+                self.toggle_bookmark();
             }
             PaletteTodoComments => {
                 self.palette.run(PaletteKind::TodoComments);
@@ -4079,6 +4088,58 @@ impl WindowTabData {
         std::thread::spawn(move || {
             send(work());
         });
+    }
+
+    /// Toggle a bookmark on the cursor line of the active editor and save the
+    /// workspace's list.
+    fn toggle_bookmark(&self) {
+        let Some(editor_data) = self.main_split.active_editor.get_untracked()
+        else {
+            return;
+        };
+        let doc = editor_data.doc();
+        let Some(path) = doc.content.get_untracked().path().cloned() else {
+            return;
+        };
+        let offset = editor_data.cursor().with_untracked(|c| c.offset());
+        let line = doc.buffer.with_untracked(|b| b.line_of_offset(offset));
+        let mut list = self.main_split.bookmarks.get_untracked();
+        let outcome = crate::bookmarks::toggle(&mut list, path, line);
+        let message = match outcome {
+            crate::bookmarks::Toggle::Added => {
+                format!("Bookmark added at line {}.", line + 1)
+            }
+            crate::bookmarks::Toggle::Removed => {
+                format!("Bookmark removed at line {}.", line + 1)
+            }
+            crate::bookmarks::Toggle::Full => {
+                self.show_message(
+                    "Bookmarks",
+                    &ShowMessageParams {
+                        typ: lsp_types::MessageType::WARNING,
+                        message: format!(
+                            "Not added: the limit of {} bookmarks is reached. Remove one first.",
+                            crate::bookmarks::MAX_BOOKMARKS
+                        ),
+                    },
+                );
+                return;
+            }
+        };
+        let db: Arc<LapceDb> = use_context().unwrap();
+        if let Err(err) =
+            crate::bookmarks::save(&db.bookmarks_file(&self.workspace), &list)
+        {
+            tracing::error!("{:?}", err);
+        }
+        self.main_split.bookmarks.set(list);
+        self.show_message(
+            "Bookmarks",
+            &ShowMessageParams {
+                typ: lsp_types::MessageType::INFO,
+                message,
+            },
+        );
     }
 
     /// Resolve the conflict hunk enclosing the cursor in the active

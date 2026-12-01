@@ -578,6 +578,14 @@ pub enum LapceWorkbenchCommand {
     #[strum(message = "Go to Recent File")]
     PaletteRecentFiles,
 
+    #[strum(serialize = "palette.bookmarks")]
+    #[strum(message = "Go to Bookmark")]
+    PaletteBookmarks,
+
+    #[strum(serialize = "bookmark.toggle")]
+    #[strum(message = "Bookmarks: Toggle at Cursor Line")]
+    ToggleBookmark,
+
     #[strum(serialize = "palette.todo_comments")]
     #[strum(message = "Go to TODO / FIXME Comment")]
     PaletteTodoComments,

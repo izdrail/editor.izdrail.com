@@ -481,6 +481,9 @@ impl PaletteData {
             PaletteKind::RecentFiles => {
                 self.get_recent_files();
             }
+            PaletteKind::Bookmarks => {
+                self.get_bookmarks();
+            }
             PaletteKind::TodoComments => {
                 self.set_route_items(crate::todo_index::discover);
             }
@@ -1470,6 +1473,52 @@ impl PaletteData {
             );
             return;
         }
+        self.items.set(items.into_iter().collect());
+    }
+
+    /// Line bookmarks of the workspace, sorted by path then line. Local
+    /// workspaces drop entries whose file no longer exists (the saved list is
+    /// left alone); remote ones show everything.
+    fn get_bookmarks(&self) {
+        let root = self.workspace.path.clone();
+        let local = self.workspace.kind.is_local();
+        let items: Vec<PaletteItem> = self
+            .main_split
+            .bookmarks
+            .get_untracked()
+            .into_iter()
+            .filter(|bookmark| !local || bookmark.path.is_file())
+            .map(|bookmark| {
+                // Local files: show the line's text and clamp a line that is
+                // now past the end of the file.
+                let (line, text) = if local {
+                    crate::bookmarks::peek_line(&bookmark.path, bookmark.line)
+                        .unwrap_or((bookmark.line, String::new()))
+                } else {
+                    (bookmark.line, String::new())
+                };
+                let shown = root
+                    .as_ref()
+                    .and_then(|root| bookmark.path.strip_prefix(root).ok())
+                    .unwrap_or(&bookmark.path)
+                    .display()
+                    .to_string();
+                PaletteItem {
+                    content: PaletteItemContent::Route {
+                        location: EditorLocation {
+                            path: bookmark.path.clone(),
+                            position: Some(EditorPosition::Line(line)),
+                            scroll_offset: None,
+                            ignore_unconfirmed: false,
+                            same_editor_tab: false,
+                        },
+                    },
+                    filter_text: format!("{shown}:{}  {text}", line + 1),
+                    score: 0,
+                    indices: Vec::new(),
+                }
+            })
+            .collect();
         self.items.set(items.into_iter().collect());
     }
 

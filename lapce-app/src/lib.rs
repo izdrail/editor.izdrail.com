@@ -29,6 +29,7 @@ pub mod blade_layouts;
 pub mod blade_outline;
 pub mod blade_props;
 pub mod blade_slots;
+pub mod bookmarks;
 pub mod browser_preview;
 pub(crate) mod buffer_transaction;
 pub mod builtin_snippets;
