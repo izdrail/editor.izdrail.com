@@ -4268,9 +4268,12 @@ pub fn launch() {
         std::process::exit(install_vsix_files(&cli.install_vsix));
     }
 
+    // All environment writes happen here, before logging or anything else
+    // starts a thread (see prepare_process_env).
     if cli.debug {
         lapce_core::diagnostics::enable_debug();
     }
+    let env_notes = prepare_process_env(cli.wait);
     let debug_mode = lapce_core::diagnostics::is_debug();
 
     let diagnostic_options = logging::startup_options();
@@ -4291,6 +4294,9 @@ pub fn launch() {
         );
     }
     trace!(TraceLevel::INFO, "Starting up Lapce..");
+    for note in &env_notes {
+        tracing::info!("{note}");
+    }
 
     #[cfg(feature = "vendored-fonts")]
     {
@@ -4315,12 +4321,6 @@ pub fn launch() {
             .load_font_source(Source::Binary(Arc::new(
                 FONT_DEJAVU_SANS_MONO_REGULAR,
             )));
-    }
-
-    let stdin = std::io::stdin();
-    if !stdin.is_terminal() {
-        trace!(TraceLevel::INFO, "Loading custom environment from shell");
-        load_shell_env();
     }
 
     // small hack to unblock terminal if launched from it
@@ -4383,9 +4383,6 @@ pub fn launch() {
         }
     }
 
-    if let Err(err) = lapce_proxy::register_lapce_path() {
-        tracing::error!("{:?}", err);
-    }
     let db = match LapceDb::new() {
         Ok(db) => Arc::new(db),
         Err(e) => {
@@ -4543,22 +4540,33 @@ pub fn launch() {
     .run();
 }
 
+/// Parse `printenv` output (`KEY=value` per line, `\r` tolerated) into pairs.
+/// Lines without `=` are dropped.
+fn parse_shell_env(env: &str) -> Vec<(&str, &str)> {
+    env.split('\n')
+        .filter_map(|line| line.split_once('='))
+        .map(|(key, value)| (key, value.trim_matches('\r')))
+        .collect()
+}
+
 /// Uses a login shell to load the correct shell environment for the current user.
-pub fn load_shell_env() {
+///
+/// This calls `set_var`, which is only sound while no other thread can read or
+/// write the environment, so `launch` runs it first, before logging (whose
+/// writer is a thread) and before anything else spawns one. Logging is not up
+/// yet at that point, so problems are returned as notes for the caller to log.
+pub fn load_shell_env() -> Vec<String> {
     use std::process::Command;
 
-    use tracing::warn;
+    let mut notes = Vec::new();
 
     #[cfg(not(windows))]
     let shell = match std::env::var("SHELL") {
         Ok(s) => s,
         Err(error) => {
             // Shell variable is not set, so we can't determine the correct shell executable.
-            trace!(
-                TraceLevel::ERROR,
-                "Failed to obtain shell environment: {error}"
-            );
-            return;
+            notes.push(format!("Failed to obtain shell environment: {error}"));
+            return notes;
         }
     };
 
@@ -4583,25 +4591,72 @@ pub fn load_shell_env() {
         Ok(output) => String::from_utf8(output.stdout).unwrap_or_default(),
 
         Err(error) => {
-            trace!(
-                TraceLevel::ERROR,
-                "Failed to obtain shell environment: {error}"
-            );
-            return;
+            notes.push(format!("Failed to obtain shell environment: {error}"));
+            return notes;
         }
     };
 
-    env.split('\n')
-        .filter_map(|line| line.split_once('='))
-        .for_each(|(key, value)| unsafe {
-            let value = value.trim_matches('\r');
-            if let Ok(v) = std::env::var(key) {
-                if v != value {
-                    warn!("Overwriting '{key}', previous value: '{v}', new value '{value}'");
-                }
-            };
+    for (key, value) in parse_shell_env(&env) {
+        if let Ok(v) = std::env::var(key) {
+            if v != value {
+                notes.push(format!(
+                    "Overwriting '{key}', previous value: '{v}', new value '{value}'"
+                ));
+            }
+        }
+        unsafe {
             std::env::set_var(key, value);
-        })
+        }
+    }
+    notes
+}
+
+/// Number of threads in this process, where the platform can say (Linux).
+fn thread_count() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_dir("/proc/self/task")
+            .ok()
+            .map(|dir| dir.count())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Everything that writes the process environment, in one place, run at the
+/// top of `launch` while the process is still single-threaded: the shell
+/// environment (when stdin is not a terminal) and the PATH entry for the
+/// editor's own directory (only in the process that stays running, not in the
+/// launcher that re-executes itself with `--wait`), and on Linux the SSL
+/// certificate variables that native-tls would otherwise add from a worker
+/// thread. After this nothing in the editor process adds environment variables
+/// on Linux. Returns notes to log once
+/// logging exists, including the thread count seen at the time.
+fn prepare_process_env(stays_running: bool) -> Vec<String> {
+    let mut notes = Vec::new();
+    let threads = thread_count();
+    if !std::io::stdin().is_terminal() {
+        notes.extend(load_shell_env());
+    }
+    // native-tls (reqwest) does this once, lazily, from whichever thread first
+    // builds a TLS client: it adds SSL_CERT_FILE / SSL_CERT_DIR with set_var.
+    // The plugin catalog does that on a worker thread while the main thread
+    // starts the GPU, and growing the environment array frees the old one under
+    // a concurrent getenv. Doing it here, first, leaves only same-value
+    // replacements (which glibc does not free) for the later call.
+    #[cfg(target_os = "linux")]
+    openssl_probe::init_ssl_cert_env_vars();
+    if stays_running {
+        if let Err(err) = lapce_proxy::register_lapce_path() {
+            notes.push(format!("register_lapce_path: {err:?}"));
+        }
+    }
+    if let Some(threads) = threads {
+        notes.push(format!("environment prepared with {threads} thread(s) alive"));
+    }
+    notes
 }
 
 pub fn get_socket() -> Result<interprocess::local_socket::LocalSocketStream> {
@@ -4868,5 +4923,59 @@ mod gravity_cli_tests {
             assert!(help.contains(flag), "missing {flag}");
         }
         assert!(help.contains("LAPCE_DEBUG=1"));
+    }
+}
+
+#[cfg(test)]
+mod startup_env_tests {
+    use super::parse_shell_env;
+
+    #[test]
+    fn shell_env_lines_parse_into_pairs() {
+        let env = "A=1\r\nPATH=/usr/bin:/bin\nEMPTY=\nnoequals\nX=a=b\n";
+        assert_eq!(
+            parse_shell_env(env),
+            vec![
+                ("A", "1"),
+                ("PATH", "/usr/bin:/bin"),
+                ("EMPTY", ""),
+                ("X", "a=b"),
+            ]
+        );
+    }
+
+    /// Guard for the startup order that keeps `set_var` single-threaded: in
+    /// `launch`, the environment is prepared before logging (whose writer is a
+    /// thread), the file watcher, the db thread or the windows exist, and no
+    /// other code in this file writes the environment.
+    #[test]
+    fn environment_is_prepared_before_any_thread_is_started() {
+        let source = include_str!("app.rs");
+        let launch = &source[source.find("pub fn launch()").unwrap()..];
+        let launch = &launch[..launch.find("\n}\n").unwrap()];
+        let at = |needle: &str| {
+            launch
+                .find(needle)
+                .unwrap_or_else(|| panic!("launch() no longer contains {needle}"))
+        };
+        let prepared = at("prepare_process_env(");
+        for later in [
+            "logging::logging(",
+            "LapceDb::new()",
+            "notify::recommended_watcher(",
+            "create_windows(",
+            "ui_watchdog::start()",
+        ] {
+            assert!(prepared < at(later), "env prepared after {later}");
+        }
+        let prepare = &source[source.find("fn prepare_process_env(").unwrap()..];
+        let prepare = &prepare[..prepare.find("\n}\n").unwrap()];
+        assert!(prepare.contains("openssl_probe::init_ssl_cert_env_vars()"));
+        assert!(!launch.contains("load_shell_env()"));
+        assert!(!launch.contains("register_lapce_path()"));
+        // The only set_var calls in this file are the shell-env loop (inside
+        // load_shell_env, called only from prepare_process_env).
+        let production = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert_eq!(production.matches("std::env::set_var(").count(), 1);
     }
 }

@@ -3951,6 +3951,7 @@ dependencies = [
  "nucleo",
  "once_cell",
  "open",
+ "openssl-probe",
  "parking_lot",
  "percent-encoding",
  "pulldown-cmark",
