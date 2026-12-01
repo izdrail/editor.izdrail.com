@@ -481,6 +481,9 @@ impl PaletteData {
             PaletteKind::RecentFiles => {
                 self.get_recent_files();
             }
+            PaletteKind::TodoComments => {
+                self.set_route_items(crate::todo_index::discover);
+            }
             PaletteKind::CssClasses => {
                 self.set_route_items(crate::tw_usage_index::discover);
             }

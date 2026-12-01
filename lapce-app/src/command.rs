@@ -578,6 +578,10 @@ pub enum LapceWorkbenchCommand {
     #[strum(message = "Go to Recent File")]
     PaletteRecentFiles,
 
+    #[strum(serialize = "palette.todo_comments")]
+    #[strum(message = "Go to TODO / FIXME Comment")]
+    PaletteTodoComments,
+
     #[strum(serialize = "palette.css_classes")]
     #[strum(message = "CSS / Tailwind Classes in Use")]
     PaletteCssClasses,

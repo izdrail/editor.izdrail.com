@@ -154,6 +154,7 @@ pub mod test_runner;
 pub mod text_area;
 pub mod text_input;
 pub mod title;
+pub mod todo_index;
 pub mod tracing;
 pub mod tw_sort;
 pub mod tw_usage_index;

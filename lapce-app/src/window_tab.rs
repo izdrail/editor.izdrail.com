@@ -1410,6 +1410,9 @@ impl WindowTabData {
             PaletteRecentFiles => {
                 self.palette.run(PaletteKind::RecentFiles);
             }
+            PaletteTodoComments => {
+                self.palette.run(PaletteKind::TodoComments);
+            }
             PaletteCssClasses => {
                 self.palette.run(PaletteKind::CssClasses);
             }
