@@ -133,16 +133,18 @@ try:
                 # click: a single shot 1s later missed it in 46554808313
                 # (frames 09/10) and failed an otherwise-green run. Poll.
                 refusal_deadline = time.monotonic() + 10
+                refusal_polls = 0
                 while time.monotonic() < refusal_deadline:
-                    refusal = gui.shot('verify-while-pending')
+                    refusal_polls += 1
+                    refusal = gui.shot('verify-while-pending-%d' % refusal_polls)
                     if 'pending proposal' in card_text(refusal) or 'reject the pending' in gui.text(refusal):
                         saw_pending_refusal = True
-                        note('PENDING_REFUSAL seen')
+                        note('PENDING_REFUSAL seen (frame verify-while-pending-%d.png)' % refusal_polls)
                         break
                     time.sleep(1.5)
                 if not saw_pending_refusal:
-                    note('PENDING_REFUSAL not seen in 10s, frame '
-                         'verify-while-pending.png (last poll shot)')
+                    note('PENDING_REFUSAL not seen in 10s, last frame '
+                         'verify-while-pending-%d.png' % refusal_polls)
                 path = gui.shot('after-refusal')
             applies += 1
             gui.shot(f'round-{applies}-before-apply')
@@ -161,15 +163,17 @@ try:
                     # Same render-latency class as the pending card: poll
                     # instead of trusting one shot 1s after the click.
                     unsaved_deadline = time.monotonic() + 10
+                    unsaved_polls = 0
                     while time.monotonic() < unsaved_deadline:
-                        if 'save these files first' in gui.text(gui.shot('verify-while-unsaved')):
+                        unsaved_polls += 1
+                        if 'save these files first' in gui.text(gui.shot('verify-while-unsaved-%d' % unsaved_polls)):
                             saw_unsaved_refusal = True
-                            note('UNSAVED_REFUSAL seen')
+                            note('UNSAVED_REFUSAL seen (frame verify-while-unsaved-%d.png)' % unsaved_polls)
                             break
                         time.sleep(1.5)
                     if not saw_unsaved_refusal:
-                        note('UNSAVED_REFUSAL not seen in 10s, frame '
-                             'verify-while-unsaved.png (last poll shot)')
+                        note('UNSAVED_REFUSAL not seen in 10s, last frame '
+                             'verify-while-unsaved-%d.png' % unsaved_polls)
             after = target.read_text()
             note(f'DISK after Apply round {applies}: {after!r} (before: {disk!r})')
             if after != disk:
@@ -222,9 +226,11 @@ try:
     if not CONTROL and not (saw_pending_refusal and saw_unsaved_refusal):
         missing = []
         if not saw_pending_refusal:
-            missing.append('pending (last poll frame verify-while-pending.png)')
+            missing.append('pending (see goal-log for the last '
+                           'verify-while-pending-N.png poll frame)')
         if not saw_unsaved_refusal:
-            missing.append('unsaved (last poll frame verify-while-unsaved.png)')
+            missing.append('unsaved (see goal-log for the last '
+                           'verify-while-unsaved-N.png poll frame)')
         raise RuntimeError('Refusals not observed in 10s polls: '
                            + ', '.join(missing))
     (gui.out / 'result.txt').write_text(('CONTROL (no early verify clicks): ' if CONTROL else '') + 'Scripted two-round /goal: pending and unsaved verify refusals, owner Apply and save, failed verify then passing verify, final file state checked on disk. Apply clicks: ' + str(applies) + '. Pixels need inspection.\n')
