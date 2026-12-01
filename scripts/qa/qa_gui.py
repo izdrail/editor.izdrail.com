@@ -187,9 +187,8 @@ class Gui:
         w = found[index]
         self.run('mousemove', str(int(w['left']) + int(w['width']) // 2), str(int(w['top']) + int(w['height']) // 2), 'click', '1')
 
-    def click_phrase(self, path, phrase, region='panel'):
-        """Click the first word of an exact word sequence. click_word('Apply') hit the
-        prose "Apply it," in the goal card, not the Apply all hunks button."""
+    def find_phrase(self, path, phrase, region='panel'):
+        """Centre (x, y) of the first word of an exact word sequence, or None."""
         from PIL import Image
         want = [t.strip('.,:;') for t in phrase.lower().split()]
         g = self.geometry()
@@ -202,9 +201,16 @@ class Gui:
             for i in range(len(toks) - len(want) + 1):
                 if toks[i:i + len(want)] == want:
                     r = rows[i]
-                    self.run('mousemove', str(int(r['left']) + int(r['width']) // 2), str(int(r['top']) + int(r['height']) // 2), 'click', '1')
-                    return
-        raise RuntimeError(f'Missing click target: {phrase}')
+                    return int(r['left']) + int(r['width']) // 2, int(r['top']) + int(r['height']) // 2
+        return None
+
+    def click_phrase(self, path, phrase, region='panel'):
+        """Click the first word of an exact word sequence. click_word('Apply') hit the
+        prose "Apply it," in the goal card, not the Apply all hunks button."""
+        found = self.find_phrase(path, phrase, region)
+        if found is None:
+            raise RuntimeError(f'Missing click target: {phrase}')
+        self.run('mousemove', str(found[0]), str(found[1]), 'click', '1')
 
     def click_window(self, from_right, from_bottom):
         """Click a point measured from the window's bottom-right corner (fixed 1443x900 layout)."""

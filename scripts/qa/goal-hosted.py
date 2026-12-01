@@ -8,7 +8,10 @@ for the human, exactly as the product requires.
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
+
+from PIL import Image, ImageChops  # fails at import, by name, if Pillow is missing (qa_gui OCR needs it too)
 
 sys.path.insert(0, str(Path(__file__).parent))
 from qa_gui import Gui
@@ -92,6 +95,32 @@ try:
     gui.type('/goal set the state to fixed --verify "sh check.sh"')
     gui.key('Return')
 
+    def region_changed(a, b, box):
+        # Fraction of pixels in box (left, top, right, bottom) whose brightness differs by >40.
+        diff = ImageChops.difference(Image.open(a).convert('L').crop(box), Image.open(b).convert('L').crop(box))
+        pixels = list(diff.getdata())
+        return sum(1 for v in pixels if v > 40) / max(1, len(pixels))
+
+    def panel_box():
+        g = gui.geometry()
+        return (int(g['X']) + int(g['WIDTH']) - 380, 50, int(g['X']) + int(g['WIDTH']), int(g['Y']) + int(g['HEIGHT']))
+
+    def panel_changed(a, b):
+        # Right panel strip: x from window right edge - 380, y from 50 (not the window origin).
+        return region_changed(a, b, panel_box())
+
+    def button_box(pos):
+        # 240x44 crop centred on the Apply button position found in scroll-before.png.
+        return (max(0, pos[0] - 120), max(0, pos[1] - 22), pos[0] + 120, pos[1] + 22)
+
+    def refusal_seen(path):
+        needle = 'reject the pending proposal before running verify'
+        # The full refusal sentence ("Apply or Reject the pending proposal before
+        # running verify."), not "pending proposal" alone, which the proposal
+        # card's own wording could match. OCR can garble the tail, so the match
+        # is lowercase and starts at "reject" in case OCR garbles "Apply or".
+        return needle in card_text(path).lower() or needle in gui.text(path).lower()
+
     def card_text(path):
         # The red "Apply or Reject the pending proposal before running verify."
         # error card sits just above the approval row. Whole-panel OCR drops it
@@ -137,7 +166,7 @@ try:
                 while time.monotonic() < refusal_deadline:
                     refusal_polls += 1
                     refusal = gui.shot('verify-while-pending-%d' % refusal_polls)
-                    if 'pending proposal' in card_text(refusal) or 'reject the pending' in gui.text(refusal):
+                    if refusal_seen(refusal):
                         saw_pending_refusal = True
                         note('PENDING_REFUSAL seen (frame verify-while-pending-%d.png)' % refusal_polls)
                         break
@@ -151,17 +180,68 @@ try:
                     # look again, then scroll back so the Apply click below still
                     # lands where the poll frame saw it.
                     g = gui.geometry()
-                    gui.run('mousemove', str(int(g['X']) + int(g['WIDTH']) - 190), str(int(g['Y']) + 300))
-                    gui.run('click', '--repeat', '10', '5')
-                    time.sleep(1)
-                    scrolled = gui.shot('verify-while-pending-scrolled')
-                    if 'pending proposal' in card_text(scrolled) or 'pending proposal' in gui.text(scrolled):
+                    wx, wy = int(g['X']) + int(g['WIDTH']) - 190, int(g['Y']) + 300
+                    before_scroll = gui.shot('scroll-before')
+                    # Required ABSENT before scrolling.
+                    if refusal_seen(before_scroll):
+                        note('PENDING_REFUSAL already visible in scroll-before.png (late render); no scroll needed')
                         saw_pending_refusal = True
-                        note('PENDING_REFUSAL seen only AFTER scrolling the panel down (frame verify-while-pending-scrolled.png): the refusal renders below the fold')
                     else:
-                        note('PENDING_REFUSAL not seen even after scrolling down (frame verify-while-pending-scrolled.png): early click appears to have no effect')
-                    gui.run('click', '--repeat', '14', '4')
-                    time.sleep(1)
+                        apply_before = (gui.find_phrase(before_scroll, 'apply all hunks')
+                                        or gui.find_phrase(before_scroll, 'apply accepted hunks'))
+                        early_verify_clicks = 1  # the single Run verify click made just before the poll
+                        stamp = datetime.now(timezone.utc).isoformat(timespec='seconds')
+                        note(f'OBSERVE {stamp} pre-Apply pending refusal, round {applies + 1}: '
+                             f'0 Apply clicks since this proposal appeared (applies_total={applies}), '
+                             f'early Run verify clicks this round={early_verify_clicks}, refusal sentence absent before scroll; '
+                             f'Apply button at {apply_before}; scrolling panel down')
+                        note(f'INPUT mousemove ({wx},{wy}); wheel-down x10 (xdotool button 5)')
+                        gui.run('mousemove', str(wx), str(wy))
+                        gui.run('click', '--repeat', '10', '5')
+                        time.sleep(1)
+                        scrolled = gui.shot('verify-while-pending-scrolled')
+                        moved = panel_changed(before_scroll, scrolled)
+                        note(f'SCROLL check: {moved:.4f} of panel pixels changed after wheel-down '
+                             f'(scroll-before.png vs verify-while-pending-scrolled.png)')
+                        if moved < 0.01:
+                            raise RuntimeError(
+                                'SCROLL HAD NO EFFECT: panel unchanged after wheel-down at '
+                                f'({wx},{wy}); pointer probably not over the scroll region. '
+                                'This says nothing about the refusal card. Frames: '
+                                'scroll-before.png, verify-while-pending-scrolled.png')
+                        # Required PRESENT after scrolling.
+                        if refusal_seen(scrolled):
+                            saw_pending_refusal = True
+                            note('PENDING_REFUSAL seen only AFTER scrolling the panel down (frame verify-while-pending-scrolled.png): the refusal renders below the fold')
+                        scrolled_ok = saw_pending_refusal
+                        # Scroll back and prove the panel is where the Apply click expects it.
+                        for attempt in (1, 2):
+                            note(f'INPUT wheel-up x14 (xdotool button 4) at ({wx},{wy}), restore attempt {attempt}')
+                            gui.run('mousemove', str(wx), str(wy))
+                            gui.run('click', '--repeat', '14', '4')
+                            time.sleep(1)
+                            restored = gui.shot('scroll-restored')
+                            changed = panel_changed(before_scroll, restored)
+                            apply_after = (gui.find_phrase(restored, 'apply all hunks')
+                                           or gui.find_phrase(restored, 'apply accepted hunks'))
+                            btn_changed = (region_changed(before_scroll, restored, button_box(apply_before))
+                                           if apply_before else 1.0)
+                            same_spot = (apply_before is not None and apply_after is not None
+                                         and abs(apply_before[0] - apply_after[0]) <= 4
+                                         and abs(apply_before[1] - apply_after[1]) <= 4)
+                            note(f'RESTORE check attempt {attempt}: {changed:.4f} of panel crop {panel_box()} (x from right edge-380, y from 50) differ from scroll-before.png; '
+                                 f'Apply button before={apply_before} after={apply_after} same_spot={same_spot}; button crop {button_box(apply_before) if apply_before else None} differs {btn_changed:.4f} '
+                                 '(frames scroll-before.png vs scroll-restored.png, same panel crop)')
+                            if changed < 0.01 and same_spot and btn_changed < 0.02:
+                                break
+                        else:
+                            raise RuntimeError('Panel not restored after scrolling back; refusing to click Apply at stale coordinates')
+                        if not scrolled_ok:
+                            raise RuntimeError(
+                                'PENDING REFUSAL NOT SEEN even after scrolling the panel down (the scroll did '
+                                'move the panel): the early Run verify click produced no visible refusal. '
+                                'Frame: verify-while-pending-scrolled.png. Product silent drop or script; '
+                                'do not count this run green.')
                 path = gui.shot('after-refusal')
             applies += 1
             gui.shot(f'round-{applies}-before-apply')
