@@ -41,6 +41,8 @@ The [professional IDE roadmap](professional-ide-roadmap.md) extends these four p
 2. Build an editing acceptance matrix around the same public `Action` API: insertion, skipping, wrapping, nesting, paste, undo/redo and tab/space indentation. Include real source language fixtures rather than claiming language coverage from generic tests.
 3. Add a current-text lexical context policy through `doc.rs` and existing syntax/lexer paths. Keep multi-caret decisions per offset; conservative behavior where context is unknown; no redundant parser or document-wide lex per keystroke.
 4. Add granular pairing/skip/smart-Enter controls with backward-compatible defaults, including projection-document routing. Add persistence and disabled-mode tests as each control lands, not only at the end.
+
+   Status, 1 December 2026: shipped. `auto-close-brackets`, `auto-close-quotes`, `skip-existing-closing`, `smart-enter`, `smart-indent` and `auto-surround` are settings with backward-compatible defaults (`defaults/settings.toml`, `lapce-app/src/config/editor.rs`). Smart Enter and indentation are separate controls (c92857a), and live reload and disabled modes have tests (c492242, fbeba33, da292b4). The "Partial or missing" bullet about absent separate controls is out of date.
 5. Improve structural Enter, indentation Backspace and matching/unmatched feedback in focused changes. Verify actual editor pixels and keyboard behavior using synthetic captures, then representative real-project fixtures. No provider calls are required for core editing.
 
 ### Phase 2: assistance
