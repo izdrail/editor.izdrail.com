@@ -1,5 +1,6 @@
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
+use lapce_core::buffer::rope_text::RopeText;
 use std::{
     io::{BufReader, IsTerminal, Read, Write},
     ops::Range,

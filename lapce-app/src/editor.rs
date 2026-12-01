@@ -7357,6 +7357,48 @@ impl EditorData {
     }
 }
 
+impl EditorData {
+    /// Ask for signature help after typing "(" or ",", and drop the popup after
+    /// ")". Projection (excerpt) documents are skipped. The answer arrives as
+    /// `CoreNotification::SignatureHelpResponse` and is matched by request id.
+    fn update_signature_help(&self, typed: &str) {
+        let signature = self.common.signature.clone();
+        let mut chars = typed.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            return;
+        };
+        if c == ')' {
+            signature.dismiss();
+            return;
+        }
+        if !crate::signature::is_trigger_char(c)
+            || !self.common.config.get_untracked().editor.show_signature
+        {
+            return;
+        }
+        let doc = self.doc();
+        if doc.projection.get_untracked().is_some() || !doc.loaded() {
+            return;
+        }
+        let Some(path) = doc.content.with_untracked(|content| content.path().cloned())
+        else {
+            return;
+        };
+        let offset = self.cursor().with_untracked(|cursor| cursor.offset());
+        let position = doc
+            .buffer
+            .with_untracked(|buffer| buffer.offset_to_position(offset));
+        let rev = doc.buffer.with_untracked(|buffer| buffer.rev());
+        // A request for another editor must not leave the old popup up while
+        // it is pending. Same editor: keep it, so a comma does not flicker.
+        if signature.request_editor.get_untracked() != self.id() {
+            signature.dismiss();
+        }
+        let request_id = signature.next_request_id(self.id(), offset, rev);
+        self.common.proxy.signature_help(request_id, path, position);
+    }
+}
+
 impl KeyPressFocus for EditorData {
     fn get_mode(&self) -> Mode {
         if self.common.find.visual.get_untracked() && self.find_focus.get_untracked()
@@ -7488,46 +7530,6 @@ impl KeyPressFocus for EditorData {
             self.inline_find.with_untracked(|f| f.is_some())
                 || self.on_screen_find.with_untracked(|f| f.active)
         }
-    }
-
-    /// Ask for signature help after typing "(" or ",", and drop the popup after
-    /// ")". Projection (excerpt) documents are skipped. The answer arrives as
-    /// `CoreNotification::SignatureHelpResponse` and is matched by request id.
-    fn update_signature_help(&self, typed: &str) {
-        let signature = self.common.signature.clone();
-        let mut chars = typed.chars();
-        let (Some(c), None) = (chars.next(), chars.next()) else {
-            return;
-        };
-        if c == ')' {
-            signature.dismiss();
-            return;
-        }
-        if !crate::signature::is_trigger_char(c)
-            || !self.common.config.get_untracked().editor.show_signature
-        {
-            return;
-        }
-        let doc = self.doc();
-        if doc.projection.get_untracked().is_some() || !doc.loaded() {
-            return;
-        }
-        let Some(path) = doc.content.with_untracked(|content| content.path().cloned())
-        else {
-            return;
-        };
-        let offset = self.cursor().with_untracked(|cursor| cursor.offset());
-        let position = doc
-            .buffer
-            .with_untracked(|buffer| buffer.offset_to_position(offset));
-        let rev = doc.buffer.with_untracked(|buffer| buffer.rev());
-        // A request for another editor must not leave the old popup up while
-        // it is pending. Same editor: keep it, so a comma does not flicker.
-        if signature.request_editor.get_untracked() != self.id() {
-            signature.dismiss();
-        }
-        let request_id = signature.next_request_id(self.id(), offset, rev);
-        self.common.proxy.signature_help(request_id, path, position);
     }
 
     fn receive_char(&self, c: &str) {
