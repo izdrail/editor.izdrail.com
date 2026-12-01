@@ -5,6 +5,7 @@ Round 1 proposes a wrong edit, so verify fails; round 2 gets the quoted failure
 and proposes the right one. The owner clicks (Apply, save, Run verify) stand in
 for the human, exactly as the product requires.
 """
+import os
 import sys
 import time
 from pathlib import Path
@@ -12,6 +13,10 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from qa_gui import Gui
 
+# GOAL_CONTROL=1: no deliberate early verify clicks. Only Apply, save, then Run
+# verify once the save is done, in both rounds. If this passes while the normal
+# run fails, the early refusals leave a sticky red card that does not block.
+CONTROL = os.environ.get('GOAL_CONTROL') == '1'
 BROKEN = 'state: broken\n'
 CHECK = "grep -q 'state: fixed' example.txt\n"
 gui = Gui(sys.argv[1], sys.argv[2], ':97', 18763,
@@ -97,6 +102,7 @@ try:
     saved_round1 = False
     last_applied_disk = None
     applies = 0
+    ready_to_verify = False
     saw_unsaved_refusal = False
     saw_pending_refusal = False
     deadline = time.monotonic() + 240
@@ -119,7 +125,7 @@ try:
             # Proposal pending. Nothing may be on disk before Apply.
             if disk not in (BROKEN, 'state: half-fixed\n'):
                 raise RuntimeError('Disk changed before Apply: ' + repr(disk))
-            if not saw_pending_refusal and 'verify:' in text:
+            if not CONTROL and not saw_pending_refusal and 'verify:' in text:
                 gui.click_phrase(path, 'run verify')
                 time.sleep(1)
                 refusal = gui.shot('verify-while-pending')
@@ -137,7 +143,7 @@ try:
             note(f'APPLY clicked round {applies}, disk={disk!r}')
             time.sleep(2)
             gui.shot('applied-unsaved')
-            if not saw_unsaved_refusal:
+            if not CONTROL and not saw_unsaved_refusal:
                 text = gui.text(gui.shot('applied-card'))
                 if 'verify:' in text:
                     gui.click_phrase(gui.shot('click-verify-unsaved'), 'run verify')
@@ -155,8 +161,11 @@ try:
             gui.key('ctrl+s')
             time.sleep(2)
             gui.shot('saved')
+            ready_to_verify = True
+            note(f'SAVED round {applies}, disk={target.read_text()!r}')
             continue
-        if 'verify:' in text:
+        if 'verify:' in text and (ready_to_verify or not CONTROL):
+            ready_to_verify = False
             gui.click_phrase(path, 'run verify')
             note('Run verify clicked, disk=' + repr(target.read_text()))
             time.sleep(4)
@@ -165,9 +174,9 @@ try:
         raise RuntimeError('Goal did not finish within the deadline')
     if target.read_text() != 'state: fixed\n':
         raise RuntimeError('Final file content wrong: ' + repr(target.read_text()))
-    if not (saw_pending_refusal and saw_unsaved_refusal):
+    if not CONTROL and not (saw_pending_refusal and saw_unsaved_refusal):
         raise RuntimeError(f'Refusals not observed: pending={saw_pending_refusal} unsaved={saw_unsaved_refusal}')
-    (gui.out / 'result.txt').write_text('Scripted two-round /goal: pending and unsaved verify refusals, owner Apply and save, failed verify then passing verify, final file state checked on disk. Pixels need inspection.\n')
+    (gui.out / 'result.txt').write_text(('CONTROL (no early verify clicks): ' if CONTROL else '') + 'Scripted two-round /goal: pending and unsaved verify refusals, owner Apply and save, failed verify then passing verify, final file state checked on disk. Pixels need inspection.\n')
 finally:
     (gui.out / 'goal-log.txt').write_text('\n'.join(log) + '\n')
     gui.stop()
