@@ -86,6 +86,14 @@ try:
     gui.type('/goal set the state to fixed --verify "sh check.sh"')
     gui.key('Return')
 
+    def card_text(path):
+        # The red "Apply or Reject the pending proposal before running verify."
+        # error card sits just above the approval row. Whole-panel OCR drops it
+        # (run 0b8c3ca, 22-applied-unsaved.png); a tight crop reads it.
+        g = gui.geometry()
+        box = (int(g['X']) + int(g['WIDTH']) - 300, int(g['Y']) + int(g['HEIGHT']) - 340, int(g['X']) + int(g['WIDTH']), int(g['Y']) + int(g['HEIGHT']) - 180)
+        return gui.text(path, box)
+
     saved_round1 = False
     last_applied_disk = None
     applies = 0
@@ -115,7 +123,7 @@ try:
                 gui.click_phrase(path, 'run verify')
                 time.sleep(1)
                 refusal = gui.shot('verify-while-pending')
-                if 'reject the pending' in gui.text(refusal):
+                if 'pending proposal' in card_text(refusal) or 'reject the pending' in gui.text(refusal):
                     saw_pending_refusal = True
                     note('PENDING_REFUSAL seen')
                 path = gui.shot('after-refusal')
@@ -137,8 +145,10 @@ try:
                     if 'save these files first' in gui.text(gui.shot('verify-while-unsaved')):
                         saw_unsaved_refusal = True
                         note('UNSAVED_REFUSAL seen')
-            if target.read_text() != BROKEN and not saved_round1 and 'half' in target.read_text():
-                raise RuntimeError('Apply wrote the file before the owner saved it')
+            after = target.read_text()
+            note(f'DISK after Apply round {applies}: {after!r} (before: {disk!r})')
+            if after != disk:
+                raise RuntimeError(f'Apply wrote the file before the owner saved it: before={disk!r} after={after!r}')
             # Focus the editor area and save.
             g = gui.geometry()
             gui.run('mousemove', str(int(g['X']) + 400), str(int(g['Y']) + 300), 'click', '1')
