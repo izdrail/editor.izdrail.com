@@ -15,19 +15,30 @@ pub enum Kind {
     Attribute,
     Import,
 }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Symbol {
     pub name: String,
     pub qualified: String,
     pub kind: Kind,
     pub namespace: String,
+    // Defaults are omitted from the persisted sidecar (about a quarter of its
+    // bytes) and restored on read, so existing v3 caches still load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visibility: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub is_static: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attributes: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub related: Vec<String>,
     pub byte: usize,
     pub end: usize,
