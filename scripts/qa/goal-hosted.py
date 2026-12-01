@@ -145,6 +145,23 @@ try:
                 if not saw_pending_refusal:
                     note('PENDING_REFUSAL not seen in 10s, last frame '
                          'verify-while-pending-%d.png' % refusal_polls)
+                    # The chat error card is the last child of the transcript scroll
+                    # (chat_view.rs, after the review panel), so a tall proposal
+                    # card pushes it below the visible strip. Scroll the panel down,
+                    # look again, then scroll back so the Apply click below still
+                    # lands where the poll frame saw it.
+                    g = gui.geometry()
+                    gui.run('mousemove', str(int(g['X']) + int(g['WIDTH']) - 190), str(int(g['Y']) + 300))
+                    gui.run('click', '--repeat', '10', '5')
+                    time.sleep(1)
+                    scrolled = gui.shot('verify-while-pending-scrolled')
+                    if 'pending proposal' in card_text(scrolled) or 'pending proposal' in gui.text(scrolled):
+                        saw_pending_refusal = True
+                        note('PENDING_REFUSAL seen only AFTER scrolling the panel down (frame verify-while-pending-scrolled.png): the refusal renders below the fold')
+                    else:
+                        note('PENDING_REFUSAL not seen even after scrolling down (frame verify-while-pending-scrolled.png): early click appears to have no effect')
+                    gui.run('click', '--repeat', '14', '4')
+                    time.sleep(1)
                 path = gui.shot('after-refusal')
             applies += 1
             gui.shot(f'round-{applies}-before-apply')
