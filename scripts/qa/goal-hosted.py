@@ -128,11 +128,18 @@ try:
                 raise RuntimeError('Disk changed before Apply: ' + repr(disk))
             if not CONTROL and not saw_pending_refusal and 'verify:' in text:
                 gui.click_phrase(path, 'run verify')
-                time.sleep(1)
-                refusal = gui.shot('verify-while-pending')
-                if 'pending proposal' in card_text(refusal) or 'reject the pending' in gui.text(refusal):
-                    saw_pending_refusal = True
-                    note('PENDING_REFUSAL seen')
+                # The red refusal card is sticky once rendered (46544248465
+                # frames 22-68), but under CI load it renders well after the
+                # click: a single shot 1s later missed it in 46554808313
+                # (frames 09/10) and failed an otherwise-green run. Poll.
+                refusal_deadline = time.monotonic() + 10
+                while time.monotonic() < refusal_deadline:
+                    refusal = gui.shot('verify-while-pending')
+                    if 'pending proposal' in card_text(refusal) or 'reject the pending' in gui.text(refusal):
+                        saw_pending_refusal = True
+                        note('PENDING_REFUSAL seen')
+                        break
+                    time.sleep(1.5)
                 path = gui.shot('after-refusal')
             applies += 1
             gui.shot(f'round-{applies}-before-apply')
@@ -148,10 +155,15 @@ try:
                 text = gui.text(gui.shot('applied-card'))
                 if 'verify:' in text:
                     gui.click_phrase(gui.shot('click-verify-unsaved'), 'run verify')
-                    time.sleep(1)
-                    if 'save these files first' in gui.text(gui.shot('verify-while-unsaved')):
-                        saw_unsaved_refusal = True
-                        note('UNSAVED_REFUSAL seen')
+                    # Same render-latency class as the pending card: poll
+                    # instead of trusting one shot 1s after the click.
+                    unsaved_deadline = time.monotonic() + 10
+                    while time.monotonic() < unsaved_deadline:
+                        if 'save these files first' in gui.text(gui.shot('verify-while-unsaved')):
+                            saw_unsaved_refusal = True
+                            note('UNSAVED_REFUSAL seen')
+                            break
+                        time.sleep(1.5)
             after = target.read_text()
             note(f'DISK after Apply round {applies}: {after!r} (before: {disk!r})')
             if after != disk:
