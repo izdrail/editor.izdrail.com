@@ -423,15 +423,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("app/Models/User.php");
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-        // Not a composer project: no formatter.
+        // Not a composer project: Pint is ignored, Mago is the default.
         touch_exec(&dir.path().join("vendor/bin/pint"), "");
-        assert!(resolve(&f).is_none());
+        assert_eq!(resolve(&f).unwrap().kind, Kind::Mago);
         std::fs::write(dir.path().join("composer.json"), "{}").unwrap();
         assert_eq!(resolve(&f).unwrap().kind, Kind::Pint);
         std::fs::remove_file(dir.path().join("vendor/bin/pint")).unwrap();
-        // Fixer binary without config is not an opt-in.
+        // Fixer binary without config is not an opt-in: Mago default.
         touch_exec(&dir.path().join("vendor/bin/php-cs-fixer"), "");
-        assert!(resolve(&f).is_none());
+        assert_eq!(resolve(&f).unwrap().kind, Kind::Mago);
         std::fs::write(dir.path().join(".php-cs-fixer.dist.php"), "<?php").unwrap();
         assert!(matches!(resolve(&f).unwrap().kind, Kind::PhpCsFixer { .. }));
     }
