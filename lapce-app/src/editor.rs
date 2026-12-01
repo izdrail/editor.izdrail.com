@@ -7520,7 +7520,13 @@ impl KeyPressFocus for EditorData {
         let position = doc
             .buffer
             .with_untracked(|buffer| buffer.offset_to_position(offset));
-        let request_id = signature.next_request_id(self.id(), offset);
+        let rev = doc.buffer.with_untracked(|buffer| buffer.rev());
+        // A request for another editor must not leave the old popup up while
+        // it is pending. Same editor: keep it, so a comma does not flicker.
+        if signature.request_editor.get_untracked() != self.id() {
+            signature.dismiss();
+        }
+        let request_id = signature.next_request_id(self.id(), offset, rev);
         self.common.proxy.signature_help(request_id, path, position);
     }
 

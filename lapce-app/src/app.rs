@@ -3272,6 +3272,47 @@ fn signature(window_tab_data: Rc<WindowTabData>) -> impl View {
     let data = window_tab_data.common.signature.clone();
     let config = window_tab_data.common.config;
     let layout_rect = data.layout_rect;
+    // Hide the popup when its context is gone: another editor or tab is
+    // active, focus left the workbench, the editor left Insert mode (Escape),
+    // or the caret is no longer inside an unclosed call (backspace past "(",
+    // overtyped ")", click or jump elsewhere).
+    {
+        let data = data.clone();
+        let window_tab_data = window_tab_data.clone();
+        create_effect(move |_| {
+            if !data.active.get() {
+                return;
+            }
+            let Some(editor_data) = window_tab_data
+                .main_split
+                .editors
+                .editor_untracked(data.request_editor.get_untracked())
+            else {
+                data.dismiss();
+                return;
+            };
+            let active_id = window_tab_data
+                .main_split
+                .active_editor
+                .get()
+                .map(|editor| editor.id());
+            let workbench_focused = window_tab_data.common.focus.get()
+                == crate::window_tab::Focus::Workbench;
+            let offset = editor_data.cursor().with(|cursor| cursor.offset());
+            let before = editor_data.doc().buffer.with(|buffer| {
+                let line = buffer.line_of_offset(offset);
+                let start = buffer.offset_of_line(line);
+                buffer.slice_to_cow(start..offset).to_string()
+            });
+            if active_id != Some(editor_data.id())
+                || !workbench_focused
+                || editor_data.cursor().with(|cursor| !cursor.is_insert())
+                || !crate::signature::inside_call(&before)
+            {
+                data.dismiss();
+            }
+        });
+    }
     let view = data.view;
     let parts = move || {
         view.get()

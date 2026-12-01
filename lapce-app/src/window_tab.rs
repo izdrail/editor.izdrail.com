@@ -2564,7 +2564,19 @@ impl WindowTabData {
             CoreNotification::SignatureHelpResponse {
                 request_id, resp, ..
             } => {
-                self.common.signature.receive(*request_id, resp);
+                // Compare against where the caret and text are now, not where
+                // they were when the question was asked.
+                let editor_data = self.main_split.editors.editor_untracked(
+                    self.common.signature.request_editor.get_untracked(),
+                );
+                if let Some(editor_data) = editor_data {
+                    let offset = editor_data.cursor().with_untracked(|c| c.offset());
+                    let rev = editor_data
+                        .doc()
+                        .buffer
+                        .with_untracked(|buffer| buffer.rev());
+                    self.common.signature.receive(*request_id, resp, offset, rev);
+                }
             }
             CoreNotification::PublishDiagnostics { diagnostics, source } => {
                 let path = path_from_url(&diagnostics.uri);
@@ -2944,7 +2956,7 @@ impl WindowTabData {
 
         // TODO(minor): affinity should be gotten from where the hover was started at.
         let (point_above, point_below) = editor.points_of_offset(
-            self.common.signature.offset.get_untracked(),
+            self.common.signature.offset.get(),
             CursorAffinity::Forward,
         );
 

@@ -40,6 +40,8 @@ pub struct SignatureData {
     /// is shown at these, not at wherever the caret is by the time it arrives.
     pub request_editor: RwSignal<EditorId>,
     pub request_offset: RwSignal<usize>,
+    /// Buffer revision at request time; an edit since then makes the answer stale.
+    pub request_rev: RwSignal<u64>,
 }
 
 impl SignatureData {
@@ -53,16 +55,23 @@ impl SignatureData {
             request_id: cx.create_rw_signal(0),
             request_editor: cx.create_rw_signal(EditorId::next()),
             request_offset: cx.create_rw_signal(0),
+            request_rev: cx.create_rw_signal(0),
         }
     }
 
     /// Issue the id for a new request, superseding every one in flight, and
     /// remember where it was asked.
-    pub fn next_request_id(&self, editor_id: EditorId, offset: usize) -> usize {
+    pub fn next_request_id(
+        &self,
+        editor_id: EditorId,
+        offset: usize,
+        rev: u64,
+    ) -> usize {
         let id = self.request_id.get_untracked() + 1;
         self.request_id.set(id);
         self.request_editor.set(editor_id);
         self.request_offset.set(offset);
+        self.request_rev.set(rev);
         id
     }
 
@@ -76,8 +85,19 @@ impl SignatureData {
     /// Apply a server answer. Returns whether it was shown. Only the newest
     /// request's answer is accepted, and an answer with no usable signature
     /// hides the popup instead of leaving the old one up.
-    pub fn receive(&self, request_id: usize, help: &SignatureHelp) -> bool {
-        if request_id != self.request_id.get_untracked() {
+    pub fn receive(
+        &self,
+        request_id: usize,
+        help: &SignatureHelp,
+        current_offset: usize,
+        current_rev: u64,
+    ) -> bool {
+        if request_id != self.request_id.get_untracked()
+            || current_offset != self.request_offset.get_untracked()
+            || current_rev != self.request_rev.get_untracked()
+        {
+            // Superseded, or the caret moved or the text changed since the
+            // question was asked: the answer describes a call that is gone.
             return false;
         }
         let editor_id = self.request_editor.get_untracked();
@@ -116,6 +136,50 @@ fn utf16_to_byte(text: &str, offset: u32) -> Option<usize> {
     (units == offset).then_some(text.len())
 }
 
+fn is_identifier_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '$'
+}
+
+/// Byte offset of `name` in `label`, searched only after the first "(" (so the
+/// function name cannot match) and only where it is not part of a longer
+/// identifier on either side.
+fn find_parameter(label: &str, name: &str) -> Option<usize> {
+    let from = label.find('(').map_or(0, |open| open + 1);
+    let mut search = from;
+    while let Some(found) = label[search..].find(name) {
+        let start = search + found;
+        let end = start + name.len();
+        let before_ok = label[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !is_identifier_char(ch) || !name.starts_with(is_identifier_char));
+        let after_ok = label[end..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !is_identifier_char(ch) || !name.ends_with(is_identifier_char));
+        if before_ok && after_ok {
+            return Some(start);
+        }
+        search = start + name.chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
+/// Whether the text before the caret (one line) is still inside a call: more
+/// "(" than ")". Strings are not parsed; this only decides when to hide the
+/// popup, and a wrong "inside" is dismissed by the next edit or key.
+pub fn inside_call(before_caret: &str) -> bool {
+    let mut depth = 0i32;
+    for ch in before_caret.chars() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth > 0
+}
+
 fn parameter_range(
     signature: &SignatureInformation,
     index: usize,
@@ -126,7 +190,7 @@ fn parameter_range(
             if name.is_empty() {
                 return None;
             }
-            let start = signature.label.find(name.as_str())?;
+            let start = find_parameter(&signature.label, name)?;
             Some(start..start + name.len())
         }
         ParameterLabel::LabelOffsets([start, end]) => {
@@ -376,17 +440,56 @@ mod tests {
         let editor = EditorId::next();
         let sig = signature("f(a)", vec![ParameterLabel::Simple("a".into())], None);
         let answer = help(vec![sig], None, Some(0));
-        let first = data.next_request_id(editor, 3);
-        let second = data.next_request_id(editor, 3);
-        assert!(!data.receive(first, &answer));
+        let first = data.next_request_id(editor, 3, 7);
+        let second = data.next_request_id(editor, 3, 7);
+        assert!(!data.receive(first, &answer, 3, 7));
         assert!(!data.active.get_untracked());
-        assert!(data.receive(second, &answer));
+        assert!(data.receive(second, &answer, 3, 7));
         assert!(data.active.get_untracked());
-        let third = data.next_request_id(editor, 3);
-        assert!(!data.receive(third, &help(vec![], None, None)));
+        let third = data.next_request_id(editor, 3, 7);
+        assert!(!data.receive(third, &help(vec![], None, None), 3, 7));
         assert!(!data.active.get_untracked());
         assert_eq!(data.view.get_untracked(), None);
         cx.dispose();
+    }
+
+    #[test]
+    fn moved_caret_or_edited_text_drops_the_answer() {
+        let cx = Scope::new();
+        let data = SignatureData::new(cx);
+        let editor = EditorId::next();
+        let sig = signature("f(a)", vec![ParameterLabel::Simple("a".into())], None);
+        let answer = help(vec![sig], None, Some(0));
+        let id = data.next_request_id(editor, 3, 7);
+        assert!(!data.receive(id, &answer, 4, 7), "caret moved");
+        assert!(!data.receive(id, &answer, 3, 8), "text edited");
+        assert!(data.receive(id, &answer, 3, 7));
+        cx.dispose();
+    }
+
+    #[test]
+    fn inside_call_needs_an_unmatched_open_paren() {
+        assert!(inside_call("greet("));
+        assert!(inside_call("greet('a', foo("));
+        assert!(inside_call("greet(foo(1), "));
+        assert!(!inside_call("greet(1)"));
+        assert!(!inside_call("greet"));
+        assert!(!inside_call(""));
+    }
+
+    #[test]
+    fn simple_label_ignores_the_function_name_and_partial_words() {
+        // "a" must not match inside "data(" or inside "name", only the real
+        // parameter after the opening parenthesis.
+        let sig = signature(
+            "data(name, a)",
+            vec![ParameterLabel::Simple("a".into())],
+            None,
+        );
+        let view = signature_view(&help(vec![sig], None, Some(0))).unwrap();
+        let range = view.active_parameter.unwrap();
+        assert_eq!(&view.label[range.clone()], "a");
+        assert_eq!(range.start, "data(name, ".len());
     }
 
     #[test]
@@ -395,9 +498,9 @@ mod tests {
         let data = SignatureData::new(cx);
         let editor = EditorId::next();
         let sig = signature("f(a)", vec![], None);
-        let pending = data.next_request_id(editor, 3);
+        let pending = data.next_request_id(editor, 3, 7);
         data.dismiss();
-        assert!(!data.receive(pending, &help(vec![sig], None, None)));
+        assert!(!data.receive(pending, &help(vec![sig], None, None), 3, 7));
         assert!(!data.active.get_untracked());
         cx.dispose();
     }
