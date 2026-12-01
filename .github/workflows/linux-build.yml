@@ -248,6 +248,19 @@ jobs:
           echo "### isIncomplete completion diagnostic exit $rc" >> "$GITHUB_STEP_SUMMARY"
           exit $rc
 
+      - name: Signature help popup check (diagnostic, non-blocking)
+        if: success() || failure()
+        continue-on-error: true
+        env:
+          LIBGL_ALWAYS_SOFTWARE: 1
+          WGPU_BACKEND: vulkan
+        run: |
+          set +e
+          python3 scripts/qa/signature-hosted.py target/release/gravity target/signature-acceptance
+          rc=$?
+          echo "### Signature help diagnostic exit $rc" >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+
       - name: Upload GUI screenshots and logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -272,6 +285,9 @@ jobs:
             target/completion-incomplete-acceptance/*.png
             target/completion-incomplete-acceptance/*.log
             target/completion-incomplete-acceptance/*.txt
+            target/signature-acceptance/*.png
+            target/signature-acceptance/*.log
+            target/signature-acceptance/*.txt
           if-no-files-found: warn
           retention-days: 14
 
