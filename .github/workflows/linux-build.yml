@@ -198,9 +198,8 @@ jobs:
           WGPU_BACKEND: vulkan
         run: python3 scripts/qa/chat-stream-hosted.py target/release/gravity target/chat-stream-acceptance
 
-      - name: Scripted /goal flow (non-blocking until two consecutive greens)
+      - name: Scripted /goal flow
         if: success() || failure()
-        continue-on-error: true
         env:
           LIBGL_ALWAYS_SOFTWARE: 1
           WGPU_BACKEND: vulkan
@@ -209,7 +208,7 @@ jobs:
           python3 scripts/qa/goal-hosted.py target/release/gravity target/goal-acceptance
           rc=$?
           if [ $rc -ne 0 ]; then
-            echo "### Goal acceptance FAILED (exit $rc) - job stays green by design (non-blocking until two consecutive greens)" >> "$GITHUB_STEP_SUMMARY"
+            echo "### Goal acceptance FAILED (exit $rc)" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "### Goal acceptance PASSED" >> "$GITHUB_STEP_SUMMARY"
           fi
