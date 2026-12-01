@@ -139,6 +139,67 @@ fn key(root: &Path, path: &Path) -> String {
         .to_string_lossy()
         .replace('\\', "/")
 }
+/// Hard cap for the persisted symbol sidecar. It is also a memory guard: the
+/// parsed cache is held three times (engine, hot map, proxy snapshot).
+const SIDECAR_CAP: usize = 64 * 1024 * 1024;
+fn is_vendor(vendor: &Path, path: &Path) -> bool {
+    // An empty vendor path (no Composer vendor dir) would match every path.
+    !vendor.as_os_str().is_empty() && path.starts_with(vendor)
+}
+/// Vendor files only feed completion for project code. Imports and attributes
+/// are used while scanning, never by a query, and private members are returned
+/// only when completing inside the same class. Project files are never trimmed.
+fn trim_vendor(symbols: &mut FileSymbols) {
+    symbols.symbols.retain(|s| {
+        !matches!(s.kind, scanner::Kind::Import | scanner::Kind::Attribute)
+            && !(matches!(
+                s.kind,
+                scanner::Kind::Method | scanner::Kind::Property | scanner::Kind::Constant
+            ) && s.visibility.as_deref() == Some("private"))
+    });
+}
+/// Serialise the cache within `cap`. Tier 1 trims vendor symbols; tier 2 drops
+/// vendor members and keeps vendor types and functions. Project symbols are
+/// never dropped; if they alone exceed `cap` the pass fails as before.
+fn fit_sidecar(
+    next: &mut Cache,
+    vendor: &Path,
+    cap: usize,
+    warnings: &mut Vec<String>,
+) -> std::io::Result<Vec<u8>> {
+    for (path, file) in next.files.iter_mut() {
+        if is_vendor(vendor, path) {
+            trim_vendor(&mut file.symbols);
+        }
+    }
+    let mut bytes = serde_json::to_vec(&*next).map_err(std::io::Error::other)?;
+    if bytes.len() > cap {
+        for (path, file) in next.files.iter_mut() {
+            if is_vendor(vendor, path) {
+                file.symbols.symbols.retain(|s| {
+                    !matches!(
+                        s.kind,
+                        scanner::Kind::Method
+                            | scanner::Kind::Property
+                            | scanner::Kind::Constant
+                    )
+                });
+            }
+        }
+        warnings.push(format!(
+            "Vendor members omitted: the symbol sidecar exceeded {} MiB",
+            cap >> 20
+        ));
+        bytes = serde_json::to_vec(&*next).map_err(std::io::Error::other)?;
+    }
+    if bytes.len() > cap {
+        return Err(std::io::Error::other(format!(
+            "symbol sidecar exceeds {} MiB from project files alone",
+            cap >> 20
+        )));
+    }
+    Ok(bytes)
+}
 pub fn blocked(path: &Path) -> bool {
     path.components().any(|p| {
         matches!(
@@ -451,14 +512,12 @@ impl Engine {
         }
         // Stage all extraction before touching the writer. Readers see old commit
         // until the single commit completes; cancellation never discards it.
+        let vendor = composer
+            .vendor
+            .canonicalize()
+            .unwrap_or_else(|_| composer.vendor.clone());
         let cache_bytes =
-            serde_json::to_vec(&next).map_err(std::io::Error::other)?;
-        if cache_bytes.len() > 64 * 1024 * 1024 {
-            return Err(std::io::Error::other(
-                "symbol sidecar exceeds64MiB; previous generation retained",
-            )
-            .into());
-        }
+            fit_sidecar(&mut next, &vendor, SIDECAR_CAP, &mut progress.warnings)?;
         // Inspection output must never veto the authoritative commit.
         let manifest = manifest_bytes(root, &next, &cache_bytes);
         // Crash between Tantivy commit and cache replacement must invalidate
@@ -997,6 +1056,84 @@ mod tests {
         assert!(!dir.join("php-cache-commit.pending").exists());
         drop(engine);
         assert_eq!(Engine::open(&dir).unwrap().symbols("Available", 10).len(), 1);
+    }
+    fn vendor_fixture(temp: &Path) -> PathBuf {
+        let root = temp.join("project");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("vendor/acme/pkg/lib")).unwrap();
+        fs::write(
+            root.join("composer.json"),
+            r#"{"autoload":{"psr-4":{"App\\":"src"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("vendor/acme/pkg/composer.json"),
+            r#"{"name":"acme/pkg","autoload":{"psr-4":{"Acme\\":"lib"}}}"#,
+        )
+        .unwrap();
+        let body = |ns: &str, class: &str| {
+            let methods = (0..50)
+                .map(|i| format!("public function open{i}() {{}}"))
+                .collect::<String>();
+            format!("<?php namespace {ns}; use Foo\\Bar; class {class} {{ {methods} private function hidden() {{}} private int $secret = 1; }}")
+        };
+        fs::write(root.join("vendor/acme/pkg/lib/Thing.php"), body("Acme", "Thing")).unwrap();
+        fs::write(root.join("src/Own.php"), body("App", "Own")).unwrap();
+        root
+    }
+    fn symbols_of(engine: &Engine, file: &str) -> Vec<scanner::Symbol> {
+        engine
+            .snapshot()
+            .into_iter()
+            .find(|(path, _)| path.ends_with(file))
+            .map(|(_, file)| file.symbols)
+            .unwrap_or_default()
+    }
+    #[test]
+    fn vendor_symbols_are_trimmed_and_project_symbols_are_not() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = vendor_fixture(temp.path());
+        let mut engine = Engine::open(&temp.path().join("index")).unwrap();
+        engine.reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false)).unwrap();
+        let vendor = symbols_of(&engine, "Thing.php");
+        let own = symbols_of(&engine, "Own.php");
+        assert!(vendor.iter().any(|s| s.name == "open0"), "vendor public API is kept");
+        assert!(!vendor.iter().any(|s| s.kind == scanner::Kind::Import));
+        assert!(!vendor.iter().any(|s| s.name == "hidden" || s.name == "secret"));
+        assert!(own.iter().any(|s| s.kind == scanner::Kind::Import));
+        assert!(own.iter().any(|s| s.name == "hidden"), "project private members stay");
+    }
+    #[test]
+    fn oversized_sidecar_drops_vendor_members_before_failing() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = vendor_fixture(temp.path());
+        let mut engine = Engine::open(&temp.path().join("index")).unwrap();
+        engine.reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false)).unwrap();
+        let vendor = root.join("vendor").canonicalize().unwrap();
+        let mut warnings = Vec::new();
+        let full = fit_sidecar(&mut engine.cache.clone(), &vendor, usize::MAX, &mut warnings).unwrap();
+        assert!(warnings.is_empty());
+        // Tier 2 saves far more than 10 bytes (50 vendor methods).
+        let mut cache = engine.cache.clone();
+        let fitted = fit_sidecar(&mut cache, &vendor, full.len() - 10, &mut warnings).unwrap();
+        assert!(fitted.len() < full.len() - 10);
+        assert_eq!(warnings.len(), 1);
+        let vendor_file = cache.files.iter().find(|(p, _)| p.ends_with("Thing.php")).unwrap().1;
+        assert!(vendor_file.symbols.symbols.iter().any(|s| s.name == "Thing"), "vendor types stay");
+        assert!(!vendor_file.symbols.symbols.iter().any(|s| s.name == "open0"));
+        let own_file = cache.files.iter().find(|(p, _)| p.ends_with("Own.php")).unwrap().1;
+        assert!(own_file.symbols.symbols.iter().any(|s| s.name == "open0"), "project symbols are never dropped");
+        // Project files alone over the cap still fail, with no previous-generation claim.
+        let error = fit_sidecar(&mut engine.cache.clone(), &vendor, 1, &mut Vec::new()).unwrap_err();
+        assert!(error.to_string().contains("project files alone"));
+    }
+    #[test]
+    fn omitted_defaults_round_trip_and_old_caches_still_load() {
+        let old = r#"{"name":"A","qualified":"A","kind":"Class","namespace":"","container":null,"visibility":null,"is_static":false,"alias":null,"target":null,"attributes":[],"related":[],"byte":0,"end":1,"line":0,"column":0}"#;
+        let symbol: scanner::Symbol = serde_json::from_str(old).unwrap();
+        let slim = serde_json::to_string(&symbol).unwrap();
+        assert!(!slim.contains("container") && !slim.contains("is_static") && !slim.contains("attributes"));
+        assert_eq!(serde_json::from_str::<scanner::Symbol>(&slim).unwrap(), symbol);
     }
     #[test]
     fn corrupt_or_wrong_digest_manifest_regenerates_without_reparsing_source() {
