@@ -989,6 +989,9 @@ remote development and WASI plugins, and PHP and web tooling.
 %autosetup -n editor.izdrail.com-%{commit} -p1
 tar -xJf %{SOURCE1}
 %cargo_prep -v vendor-crates
+# Git dependencies must also resolve from the vendor directory (offline build).
+cfg=$(ls .cargo/config.toml .cargo/config 2>/dev/null | head -1)
+cat vendor-crates/.git-sources.toml >> "$cfg"
 # System libgit2 and OpenSSL instead of the vendored copies.
 sed -i 's/, features = \["vendored-openssl", "vendored-libgit2"\]//' Cargo.toml
 # System DejaVu fonts instead of the embedded copies.
