@@ -6,7 +6,7 @@ src=$(readlink -f "$1"); out=$(readlink -f "$2")
 cd "$src"
 rm -rf vendor-rpm
 # The in-tree vendor/floem fork stays as source; only registry and git crates are vendored.
-cargo vendor --locked --versioned-dirs=false vendor-rpm >/dev/null
+cargo vendor --locked vendor-rpm >/dev/null
 # Drop bundled copies of system libraries (Fedora policy). Their checksum files must be emptied.
 for d in vendor-rpm/libgit2-sys/libgit2 vendor-rpm/openssl-src vendor-rpm/libz-sys/src/zlib; do
   rm -rf "$d"
