@@ -243,6 +243,13 @@ pub enum ProxyRequest {
     GetDocumentFormatting {
         path: PathBuf,
     },
+    /// Format with one named formatter, bypassing Pint, php-cs-fixer and the
+    /// language servers. Only `"mago"` exists; the answer is `GetDocumentFormatting`
+    /// edits, and a failure is an error whose message is meant for the user.
+    FormatDocumentWith {
+        path: PathBuf,
+        formatter: String,
+    },
     GetOpenFilesContent {},
     GetFiles {
         path: String,
@@ -1128,6 +1135,15 @@ impl ProxyRpcHandler {
         f: impl ProxyCallback + 'static,
     ) {
         self.request_async(ProxyRequest::GetDocumentFormatting { path }, f);
+    }
+
+    pub fn format_document_with(
+        &self,
+        path: PathBuf,
+        formatter: String,
+        f: impl ProxyCallback + 'static,
+    ) {
+        self.request_async(ProxyRequest::FormatDocumentWith { path, formatter }, f);
     }
 
     pub fn get_semantic_tokens(

@@ -52,6 +52,9 @@ pub enum Kind {
     Pint,
     /// php-cs-fixer with the project's config, run on a temporary copy.
     PhpCsFixer { config: PathBuf },
+    /// The built-in Mago library formatter (`mago_format`), the default for PHP;
+    /// `program` is unused and `root` is where its `mago.toml` would be.
+    Mago,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +92,20 @@ fn resolve_php(file: &Path) -> Option<Formatter> {
     None
 }
 
+/// The built-in Mago formatter: the default for every PHP file. Blade templates
+/// are not PHP, so they never get it. Pint and php-cs-fixer are tried first by
+/// the caller, so a project that configures them keeps them. `root` is the
+/// directory of the nearest `mago.toml` (its settings apply), else the file's
+/// own directory (defaults).
+fn resolve_mago(file: &Path) -> Option<Formatter> {
+    if file.file_name()?.to_str()?.ends_with(".blade.php") {
+        return None;
+    }
+    let root = crate::mago_format::project_root(file)
+        .or_else(|| file.parent().map(Path::to_path_buf))?;
+    Some(Formatter { program: PathBuf::new(), root, kind: Kind::Mago })
+}
+
 fn has_prettier_config(dir: &Path) -> bool {
     if CONFIG_NAMES.iter().any(|n| dir.join(n).is_file()) {
         return true;
@@ -116,7 +133,7 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
 pub fn resolve(file: &Path) -> Option<Formatter> {
     let ext = file.extension()?.to_str()?;
     if ext == "php" {
-        return resolve_php(file);
+        return resolve_php(file).or_else(|| resolve_mago(file));
     }
     if !EXTENSIONS.contains(&ext) {
         return None;
@@ -148,6 +165,12 @@ pub fn format(formatter: &Formatter, file: &Path, text: &str) -> Option<String> 
     match &formatter.kind {
         Kind::Prettier => format_stdin(formatter, file, text),
         Kind::Pint | Kind::PhpCsFixer { .. } => format_temp_file(formatter, text),
+        Kind::Mago => {
+            let settings = crate::mago_format::settings_from_file(
+                &formatter.root.join(crate::mago_format::CONFIG_FILE),
+            );
+            crate::mago_format::format_php(text, settings).ok()
+        }
     }
 }
 
@@ -176,7 +199,7 @@ fn format_temp_file(formatter: &Formatter, text: &str) -> Option<String> {
                 .arg("--quiet")
                 .arg(&tmp);
         }
-        Kind::Prettier => return None,
+        Kind::Prettier | Kind::Mago => return None,
     }
     let ok = run_with_timeout(
         cmd.current_dir(&formatter.root).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()),
@@ -257,6 +280,35 @@ fn run_with_timeout(
     Some((status?.success(), out))
 }
 
+/// One edit replacing only the lines that differ, or none when nothing changed.
+/// Equal leading and trailing lines are left out so cursors, folds and scroll
+/// outside the changed block are not disturbed. `end` is the position of the end
+/// of the old text. Applying the edit to `old` gives exactly `new`.
+pub fn trimmed_edit(old: &str, new: String, end: Position) -> Vec<TextEdit> {
+    if old == new {
+        return Vec::new();
+    }
+    let old_lines: Vec<&str> = old.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = new.split_inclusive('\n').collect();
+    let max = old_lines.len().min(new_lines.len());
+    let prefix = (0..max).take_while(|&i| old_lines[i] == new_lines[i]).count();
+    let suffix = (0..max - prefix)
+        .take_while(|&i| {
+            old_lines[old_lines.len() - 1 - i] == new_lines[new_lines.len() - 1 - i]
+        })
+        .count();
+    let old_end_line = old_lines.len() - suffix;
+    let end_position = if suffix > 0 {
+        Position::new(old_end_line as u32, 0)
+    } else {
+        end
+    };
+    vec![TextEdit {
+        range: Range { start: Position::new(prefix as u32, 0), end: end_position },
+        new_text: new_lines[prefix..new_lines.len() - suffix].concat(),
+    }]
+}
+
 /// One edit replacing the whole document, or none when nothing changed.
 /// `end` is the position of the end of the old text.
 pub fn whole_document_edit(old: &str, new: String, end: Position) -> Vec<TextEdit> {
@@ -288,7 +340,7 @@ mod tests {
     fn unsupported_extension_is_skipped() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".prettierrc"), "{}").unwrap();
-        assert!(resolve(&dir.path().join("a.php")).is_none());
+        assert!(resolve(&dir.path().join("a.rs")).is_none());
     }
 
     #[test]
@@ -371,15 +423,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("app/Models/User.php");
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-        // Not a composer project: no formatter.
+        // Not a composer project: Pint is ignored, Mago is the default.
         touch_exec(&dir.path().join("vendor/bin/pint"), "");
-        assert!(resolve(&f).is_none());
+        assert_eq!(resolve(&f).unwrap().kind, Kind::Mago);
         std::fs::write(dir.path().join("composer.json"), "{}").unwrap();
         assert_eq!(resolve(&f).unwrap().kind, Kind::Pint);
         std::fs::remove_file(dir.path().join("vendor/bin/pint")).unwrap();
-        // Fixer binary without config is not an opt-in.
+        // Fixer binary without config is not an opt-in: Mago default.
         touch_exec(&dir.path().join("vendor/bin/php-cs-fixer"), "");
-        assert!(resolve(&f).is_none());
+        assert_eq!(resolve(&f).unwrap().kind, Kind::Mago);
         std::fs::write(dir.path().join(".php-cs-fixer.dist.php"), "<?php").unwrap();
         assert!(matches!(resolve(&f).unwrap().kind, Kind::PhpCsFixer { .. }));
     }
@@ -413,5 +465,91 @@ mod tests {
         assert_eq!(format_retry(&f, &dir.path().join("a.php"), "x").as_deref(), Some("fixed"));
         let bad = Formatter { program: dir.path().join("missing"), root: dir.path().to_path_buf(), kind: Kind::PhpCsFixer { config: cfg } };
         assert!(format(&bad, &dir.path().join("a.php"), "x").is_none());
+    }
+
+    fn apply(old: &str, edits: &[TextEdit]) -> String {
+        let [edit] = edits else { return old.to_string() };
+        let lines: Vec<&str> = old.split_inclusive('\n').collect();
+        let offset = |p: Position| -> usize {
+            if p.line as usize >= lines.len() {
+                old.len()
+            } else {
+                lines[..p.line as usize].iter().map(|l| l.len()).sum::<usize>()
+                    + p.character as usize
+            }
+        };
+        let (a, b) = (offset(edit.range.start), offset(edit.range.end));
+        format!("{}{}{}", &old[..a], edit.new_text, &old[b..])
+    }
+
+    fn end_of(text: &str) -> Position {
+        let line = text.matches('\n').count() as u32;
+        let last = text.rsplit('\n').next().unwrap_or("");
+        Position::new(line, last.encode_utf16().count() as u32)
+    }
+
+    #[test]
+    fn trimmed_edit_changes_only_the_differing_block() {
+        let old = "a\nb\nc\nd\ne\n";
+        let new = "a\nb\nX\nY\nd\ne\n".to_string();
+        let edits = trimmed_edit(old, new.clone(), end_of(old));
+        assert_eq!(edits.len(), 1);
+        assert_eq!(edits[0].range.start, Position::new(2, 0));
+        assert_eq!(edits[0].range.end, Position::new(3, 0));
+        assert_eq!(edits[0].new_text, "X\nY\n");
+        assert_eq!(apply(old, &edits), new);
+    }
+
+    #[test]
+    fn trimmed_edit_handles_edges_and_equal_text() {
+        assert!(trimmed_edit("a\n", "a\n".to_string(), Position::new(1, 0)).is_empty());
+        for (old, new) in [
+            ("", "a\n"),
+            ("a\n", ""),
+            ("a\nb", "a\nb\n"),
+            ("a\nb\n", "a\nb"),
+            ("x\ny\n", "y\n"),
+            ("y\n", "x\ny\n"),
+            ("same\nold\n", "same\nnew"),
+            ("a\nb\nc\n", "a\nb\nb\nc\n"),
+        ] {
+            let edits = trimmed_edit(old, new.to_string(), end_of(old));
+            assert_eq!(apply(old, &edits), new, "{old:?} -> {new:?}");
+        }
+    }
+
+    #[test]
+    fn mago_is_the_php_default_after_pint_and_never_for_blade() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.php");
+        let blade = dir.path().join("v.blade.php");
+        std::fs::write(&file, "<?php\n").unwrap();
+        std::fs::write(&blade, "<p></p>\n").unwrap();
+        // No config anywhere: Mago with defaults, rooted at the file's directory.
+        let f = resolve(&file).unwrap();
+        assert_eq!(f.kind, Kind::Mago);
+        assert_eq!(f.root, dir.path());
+        assert!(resolve(&blade).is_none());
+        // A mago.toml in an ancestor supplies the settings.
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let nested = dir.path().join("src/b.php");
+        std::fs::write(dir.path().join("mago.toml"), "[formatter]\n").unwrap();
+        assert_eq!(resolve(&nested).unwrap().root, dir.path());
+        // Pint in the same project wins.
+        std::fs::write(dir.path().join("composer.json"), "{}").unwrap();
+        std::fs::create_dir_all(dir.path().join("vendor/bin")).unwrap();
+        std::fs::write(dir.path().join("vendor/bin/pint"), "").unwrap();
+        assert_eq!(resolve(&file).unwrap().kind, Kind::Pint);
+    }
+
+    #[test]
+    fn mago_formats_the_buffer_text_through_format() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("mago.toml"), "[formatter]\nprint-width = 80\n").unwrap();
+        let file = dir.path().join("a.php");
+        let f = resolve(&file).unwrap();
+        let out = format(&f, &file, "<?php\n$x=[1,2,   3];\n").unwrap();
+        assert!(out.contains("[1, 2, 3]"), "{out}");
+        assert!(format(&f, &file, "<?php\n$a = ;\n").is_none());
     }
 }

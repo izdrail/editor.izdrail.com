@@ -586,6 +586,10 @@ pub enum LapceWorkbenchCommand {
     #[strum(message = "Bookmarks: Toggle at Cursor Line")]
     ToggleBookmark,
 
+    #[strum(serialize = "format_document_with_mago")]
+    #[strum(message = "Format Document With Mago")]
+    FormatDocumentWithMago,
+
     #[strum(serialize = "palette.todo_comments")]
     #[strum(message = "Go to TODO / FIXME Comment")]
     PaletteTodoComments,
