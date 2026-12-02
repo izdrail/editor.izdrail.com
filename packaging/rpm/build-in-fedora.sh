@@ -6,9 +6,15 @@ set -uo pipefail
 out=/work/rpm-out; mkdir -p "$out"
 exec > >(tee "$out/build.log") 2>&1
 cat /etc/os-release | sed -n '1,3p'
-dnf -y -q install rpm-build rpmdevtools rpmlint cargo-rpm-macros rust cargo gcc gcc-c++ clang cmake git tar xz python3 \
+dnf -y -q install --skip-unavailable --setopt=install_weak_deps=False \
+  rpm-build rpmdevtools rpmlint cargo-rpm-macros rust cargo gcc gcc-c++ clang cmake git tar xz python3 \
   openssl-devel libgit2-devel zlib-devel libxkbcommon-x11-devel libxcb-devel wayland-devel vulkan-loader-devel fontconfig-devel \
-  desktop-file-utils libappstream-glib cargo-vendor-filterer
+  desktop-file-utils libappstream-glib 2>&1 | tail -15
+echo "== packages that did not install"
+for p in rpm-build rpmdevtools rpmlint cargo-rpm-macros rust cargo gcc gcc-c++ clang cmake git tar xz python3 \
+  openssl-devel libgit2-devel zlib-devel libxkbcommon-x11-devel libxcb-devel wayland-devel vulkan-loader-devel fontconfig-devel \
+  desktop-file-utils libappstream-glib; do rpm -q "$p" >/dev/null 2>&1 || echo "MISSING $p"; done
+echo "== libgit2 candidates"; dnf -q repoquery 'libgit2*' 2>&1 | sort -u | head -10
 echo "== toolchain"; rustc --version; cargo --version
 msrv=$(sed -n 's/^rust-version *= *"\(.*\)"/\1/p' /work/src/Cargo.toml | head -1)
 echo "project MSRV $msrv"
