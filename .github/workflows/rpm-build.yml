@@ -1,0 +1,35 @@
+name: RPM build (Fedora, diagnostic)
+# Manual only. Builds an RPM in a clean Fedora container and runs rpmlint.
+# Publishes NOTHING: attaching the RPM to a GitHub Release needs Stefan's go.
+on:
+  workflow_dispatch:
+    inputs:
+      fedora:
+        description: Fedora release for the build container
+        default: "rawhide"
+permissions:
+  contents: read
+jobs:
+  rpm:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Build in clean Fedora container
+        run: |
+          mkdir -p rpm-out
+          docker run --rm --privileged -v "$PWD":/work/src -v "$PWD/rpm-out":/work/rpm-out -w /work \
+            fedora:${{ inputs.fedora }} bash -c 'git config --global --add safe.directory /work/src; dnf -y -q install git >/dev/null; cd /work/src && bash packaging/rpm/build-in-fedora.sh'
+      - name: Summary
+        if: always()
+        run: |
+          { echo '### RPM build'; tail -40 rpm-out/build.log 2>/dev/null; ls -la rpm-out; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rpm-build-${{ inputs.fedora }}
+          path: rpm-out/
+          if-no-files-found: warn
+          retention-days: 14
