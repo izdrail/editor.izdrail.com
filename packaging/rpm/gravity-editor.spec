@@ -994,6 +994,10 @@ cfg=$(ls .cargo/config.toml .cargo/config 2>/dev/null | head -1)
 cat vendor-crates/.git-sources.toml >> "$cfg"
 # System libgit2 and OpenSSL instead of the vendored copies.
 sed -i 's/, features = \["vendored-openssl", "vendored-libgit2"\]//' Cargo.toml
+# The regalloc2 git [patch] is unused (the lock lists it under patch.unused), and an unused
+# git patch cannot be resolved offline: drop it from the manifest and the lock.
+sed -i '/^regalloc2 *= *{.*bytecodealliance\/regalloc2/d' Cargo.toml
+sed -i '/^\[\[patch.unused\]\]/,/^$/d' Cargo.lock
 # System DejaVu fonts instead of the embedded copies.
 sed -i 's/^default        = \["vendored-fonts", "logos-php"\]/default        = ["logos-php"]/' lapce-app/Cargo.toml
 %cargo_vendor_manifest

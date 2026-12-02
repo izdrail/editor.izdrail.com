@@ -5,7 +5,7 @@ RPM versions cannot carry '+build' metadata or '-' (e.g. 0.11.0+wasi-snapshot-pr
 1.0.0-rc.1): drop '+...' and turn '-' into '~' (pre-release sorts before the release).
 """
 import re, sys
-s = open(sys.argv[1] if len(sys.argv) > 1 else 'Cargo.lock').read()
+s = open(sys.argv[1] if len(sys.argv) > 1 else 'Cargo.lock').read().split('[[patch.unused]]')[0]
 pk = set()
 for blk in s.split('[[package]]')[1:]:
     n = re.search(r'name = "(.*)"', blk).group(1)
