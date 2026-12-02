@@ -30,7 +30,7 @@ git archive --format=tar.gz --prefix="editor.izdrail.com-$commit/" -o ~/rpmbuild
 bash packaging/rpm/make-vendor.sh /work/src ~/rpmbuild/SOURCES/gravity-editor-$short-vendor.tar.xz || { echo "VENDOR FAILED"; exit 1; }
 rm -rf vendor-crates
 sed "s/^%global commit .*/%global commit      $commit/" packaging/rpm/gravity-editor.spec > ~/rpmbuild/SPECS/gravity-editor.spec
-echo "== rpmlint spec"; rpmlint ~/rpmbuild/SPECS/gravity-editor.spec | tee "$out/rpmlint-spec.txt"
+echo "== rpmlint spec"; rm -rf /tmp/lint && mkdir /tmp/lint && cp ~/rpmbuild/SPECS/gravity-editor.spec /tmp/lint/ && (cd /tmp/lint && rpmlint gravity-editor.spec) 2>&1 | tee "$out/rpmlint-spec.txt"
 echo "== licenses of vendored crates"; (cd /work/src && cargo metadata --locked --format-version 1 2>/dev/null | python3 -c '
 import json,sys,collections
 m=json.load(sys.stdin); c=collections.Counter(p.get("license") or "NONE" for p in m["packages"])
