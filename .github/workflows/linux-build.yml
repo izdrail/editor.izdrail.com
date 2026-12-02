@@ -261,6 +261,20 @@ jobs:
           echo "### Signature help diagnostic exit $rc" >> "$GITHUB_STEP_SUMMARY"
           exit $rc
 
+      - name: Mago formatter GUI check (diagnostic, non-blocking)
+        if: success() || failure()
+        continue-on-error: true
+        env:
+          LIBGL_ALWAYS_SOFTWARE: 1
+          WGPU_BACKEND: vulkan
+        run: |
+          set +e
+          python3 scripts/qa/mago-format-hosted.py target/release/gravity target/mago-acceptance
+          rc=$?
+          cat target/mago-acceptance/result.txt >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+          echo "### Mago GUI check exit $rc" >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+
       - name: Upload GUI screenshots and logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -288,6 +302,9 @@ jobs:
             target/signature-acceptance/*.png
             target/signature-acceptance/*.log
             target/signature-acceptance/*.txt
+            target/mago-acceptance/*.png
+            target/mago-acceptance/*.log
+            target/mago-acceptance/*.txt
           if-no-files-found: warn
           retention-days: 14
 
