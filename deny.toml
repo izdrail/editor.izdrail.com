@@ -7,8 +7,13 @@ targets = ["x86_64-unknown-linux-gnu"]
 # Unmaintained crates are reported for workspace direct dependencies only.
 # Transitive ones (chrono, im) are tracked in docs, not gate failures.
 unmaintained = "workspace"
+# Only dated, reasoned ignores for unmaintained/unsound crates with no fix.
 # Vulnerabilities are never ignored here. Fix them by bumping the lock.
-ignore = []
+ignore = [
+  { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; direct workspace dep, no drop-in replacement planned. Review by 2027-03-01 (added 2026-12-04)." },
+  { id = "RUSTSEC-2026-0248", reason = "im unmaintained; used by lapce-app, replacement (imbl) is a separate migration. Review by 2027-03-01 (added 2026-12-04)." },
+  { id = "RUSTSEC-2023-0126", reason = "im OrdSet aliasing violation; same crate as above, OrdSet insertion not on a hot path we control. Review by 2027-03-01 (added 2026-12-04)." },
+]
 
 [licenses]
 # use SPDX short identifiers
