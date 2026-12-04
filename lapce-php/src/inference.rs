@@ -78,8 +78,44 @@ fn type_text(raw: &str, confidence: Confidence) -> Option<Type> {
         confidence,
     })
 }
+/// The class `self`, `static` and `$this` mean at `n`: the nearest enclosing
+/// class, interface or enum. Closures and arrow functions inherit it. Traits
+/// (`self` is the using class), anonymous classes and plain functions have none.
+fn class_context(n: Node, rope: &Rope) -> Option<String> {
+    let mut ancestor = n.parent();
+    while let Some(p) = ancestor {
+        match p.kind() {
+            "class_declaration" | "interface_declaration" | "enum_declaration" => {
+                return p.child_by_field_name("name").map(|x| text(x, rope));
+            }
+            "trait_declaration" | "anonymous_class" | "function_definition" => {
+                return None;
+            }
+            _ => {}
+        }
+        ancestor = p.parent();
+    }
+    None
+}
+/// Replace the context keywords with the enclosing class. Without one they
+/// are unknown, and `parent` is always unknown (it needs the `extends` clause).
+fn resolve_context(ty: Option<Type>, class: Option<&str>) -> Option<Type> {
+    let ty = ty?;
+    if ty.name.eq_ignore_ascii_case("self") || ty.name.eq_ignore_ascii_case("static") {
+        class.map(|c| Type {
+            name: c.to_owned(),
+            confidence: ty.confidence,
+        })
+    } else if ty.name.eq_ignore_ascii_case("parent") {
+        None
+    } else {
+        Some(ty)
+    }
+}
 /// A documented type as a member-lookup owner: one class, optionally nullable.
+/// `$this` is `static`, resolved later by [`resolve_context`].
 fn doc_type(raw: &str) -> Option<Type> {
+    let raw = if raw.trim() == "$this" { "static" } else { raw };
     crate::phpdoc::single_class(raw)
         .and_then(|name| type_text(&name, Confidence::Documented))
 }
@@ -127,6 +163,8 @@ impl Analysis {
                     chunk.hash(&mut hash);
                 }
                 doc_before(n, rope).hash(&mut hash);
+                let class = class_context(n, rope);
+                class.hash(&mut hash);
                 let signature = hash.finish();
                 let reused = old_by_range
                     .get(&(n.start_byte(), n.end_byte(), parent, signature))
@@ -134,7 +172,7 @@ impl Analysis {
                 let scope = if let Some(scope) = reused {
                     scope
                 } else {
-                    Arc::new(analyze_scope(n, parent, signature, rope, cancel)?)
+                    Arc::new(analyze_scope(n, parent, signature, class.as_deref(), rope, cancel)?)
                 };
                 next_parent = Some(result.scopes.len());
                 result.scopes.push(scope);
@@ -212,6 +250,7 @@ fn analyze_scope(
     n: Node,
     parent: Option<usize>,
     signature: u64,
+    class: Option<&str>,
     rope: &Rope,
     cancel: &AtomicUsize,
 ) -> Result<Scope, Error> {
@@ -220,12 +259,14 @@ fn analyze_scope(
         range: n.byte_range(),
         parent,
         bindings: vec![],
-        return_type: n
-            .child_by_field_name("return_type")
-            .and_then(|t| type_text(&text(t, rope), Confidence::Declared))
-            .or_else(|| {
-                crate::phpdoc::return_type(&doc).and_then(|raw| doc_type(&raw))
-            }),
+        return_type: resolve_context(
+            n.child_by_field_name("return_type")
+                .and_then(|t| type_text(&text(t, rope), Confidence::Declared))
+                .or_else(|| {
+                    crate::phpdoc::return_type(&doc).and_then(|raw| doc_type(&raw))
+                }),
+            class,
+        ),
         diagnostics: vec![],
         dynamic: false,
         signature,
@@ -236,13 +277,15 @@ fn analyze_scope(
             if let Some(name) = p.child_by_field_name("name") {
                 let name_text =
                     text(name, rope).trim_start_matches('&').trim().to_owned();
-                let ty = p
-                    .child_by_field_name("type")
-                    .and_then(|t| type_text(&text(t, rope), Confidence::Declared))
-                    .or_else(|| {
-                        crate::phpdoc::param_type(&doc, &name_text)
-                            .and_then(|raw| doc_type(&raw))
-                    });
+                let ty = resolve_context(
+                    p.child_by_field_name("type")
+                        .and_then(|t| type_text(&text(t, rope), Confidence::Declared))
+                        .or_else(|| {
+                            crate::phpdoc::param_type(&doc, &name_text)
+                                .and_then(|raw| doc_type(&raw))
+                        }),
+                    class,
+                );
                 scope.bindings.push(Binding {
                     name: name_text,
                     range: name.byte_range(),
@@ -625,9 +668,16 @@ fn analyze_scope(
             "object_creation_expression" => child_nodes(r)
                 .into_iter()
                 .find(|c| {
-                    matches!(c.kind(), "name" | "qualified_name" | "relative_name")
+                    matches!(
+                        c.kind(),
+                        "name" | "qualified_name" | "relative_name" | "relative_scope"
+                    )
                 })
                 .and_then(|t| type_text(&text(t, rope), Confidence::Inferred)),
+            "variable_name" if text(r, rope) == "$this" => class.map(|c| Type {
+                name: c.to_owned(),
+                confidence: Confidence::Inferred,
+            }),
             "variable_name" => scope
                 .bindings
                 .iter()
@@ -651,7 +701,7 @@ fn analyze_scope(
         scope.bindings.push(Binding {
             name,
             range: left.byte_range(),
-            ty: documented.or(inferred),
+            ty: resolve_context(documented.or(inferred), class),
             parameter: false,
             captured: false,
             available: a.end_byte(),
@@ -797,6 +847,37 @@ mod tests {
         assert_eq!(doc("$y"), None);
         let scope = d.analysis.scope_at(at).unwrap();
         assert_eq!(scope.return_type.as_ref().unwrap().name, "Receipt");
+    }
+    #[test]
+    fn self_static_and_this_resolve_to_the_enclosing_class() {
+        let s = "<?php class Order { /** @return $this */ function a(self $o, ?static $p, parent $q) { $me = $this; $n = new static(); $m = new self; $f = function () { return 1; }; return 1; } }
+trait T { function t(self $x) { return 1; } }
+function free(self $x) { $y = $this; return 1; }
+$anon = new class { function m(self $x) { return 1; } };";
+        let d = document(s);
+        let ty = |at: usize, name: &str| {
+            d.analysis
+                .bindings_at(at)
+                .get(name)
+                .and_then(|b| b.ty.clone())
+                .map(|t| (t.name, t.confidence))
+        };
+        let a = s.find("return 1; } }\ntrait").unwrap();
+        assert_eq!(ty(a, "$o"), Some(("Order".into(), Confidence::Declared)));
+        assert_eq!(ty(a, "$p"), Some(("Order".into(), Confidence::Declared)));
+        assert_eq!(ty(a, "$q"), None);
+        assert_eq!(ty(a, "$me"), Some(("Order".into(), Confidence::Inferred)));
+        assert_eq!(ty(a, "$n"), Some(("Order".into(), Confidence::Inferred)));
+        assert_eq!(ty(a, "$m"), Some(("Order".into(), Confidence::Inferred)));
+        let scope = d.analysis.scope_at(a).unwrap();
+        assert_eq!(scope.return_type.as_ref().unwrap().name, "Order");
+        assert_eq!(scope.return_type.as_ref().unwrap().confidence, Confidence::Documented);
+        let t = s.find("return 1; } }\nfunction").unwrap();
+        assert_eq!(ty(t, "$x"), None);
+        let f = s.find("return 1; }\n$anon").unwrap();
+        assert_eq!(ty(f, "$y"), None);
+        let m = s.rfind("return 1").unwrap();
+        assert_eq!(ty(m, "$x"), None);
     }
     #[test]
     fn nested_scopes_are_separate_and_captures_explicit() {
