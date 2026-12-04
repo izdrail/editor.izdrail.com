@@ -275,6 +275,20 @@ jobs:
           echo "### Mago GUI check exit $rc" >> "$GITHUB_STEP_SUMMARY"
           exit $rc
 
+      - name: PHP docblock members GUI check (diagnostic, non-blocking)
+        if: success() || failure()
+        continue-on-error: true
+        env:
+          LIBGL_ALWAYS_SOFTWARE: 1
+          WGPU_BACKEND: vulkan
+        run: |
+          set +e
+          python3 scripts/qa/php-doc-members-hosted.py target/release/gravity target/php-doc-acceptance
+          rc=$?
+          cat target/php-doc-acceptance/result.txt >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+          echo "### PHP doc members GUI check exit $rc" >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+
       - name: Upload GUI screenshots and logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -305,6 +319,9 @@ jobs:
             target/mago-acceptance/*.png
             target/mago-acceptance/*.log
             target/mago-acceptance/*.txt
+            target/php-doc-acceptance/*.png
+            target/php-doc-acceptance/*.log
+            target/php-doc-acceptance/*.txt
           if-no-files-found: warn
           retention-days: 14
 
