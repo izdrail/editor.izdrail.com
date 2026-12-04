@@ -7,8 +7,10 @@
 //! (`array<int, string> $items`). Parameter names may carry `&` or `...`.
 //!
 //! A documented type only becomes an owner for member lookup through
-//! [`single_class`]: one class, optionally nullable. Unions of several types,
-//! intersections, generics, arrays and shapes stay unknown, as before.
+//! [`single_class`]: one class, optionally nullable or `|false`, with generic
+//! arguments dropped (`Collection<int, User>` owns `Collection`). Unions of
+//! several classes, intersections, arrays, shapes and pseudo-generics such as
+//! `array<...>` and `list<...>` stay unknown.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagKind {
@@ -138,26 +140,90 @@ pub fn var_type(comment: &str, name: &str) -> Option<String> {
     .map(|t| t.ty.clone())
 }
 
+/// Split at top-level `|` only, so `Map<string, A|B>|null` is two parts.
+/// `None` when the brackets do not balance.
+fn split_union(raw: &str) -> Option<Vec<&str>> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for (i, c) in raw.char_indices() {
+        match c {
+            '<' | '(' | '{' | '[' => depth += 1,
+            '>' | ')' | '}' | ']' => depth = depth.checked_sub(1)?,
+            '|' if depth == 0 => {
+                parts.push(raw[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    parts.push(raw[start..].trim());
+    Some(parts)
+}
+
+/// Generic heads that are not classes: `array<int, Foo>` is an array.
+const PSEUDO_GENERICS: &[&str] = &["array", "list", "iterable", "int"];
+
+/// The class name of one union member: `Foo`, `\A\Foo` or `Foo<...>` where the
+/// `<...>` group is the whole rest of the part (`Foo<int>[]` is an array).
+fn class_name(part: &str) -> Option<&str> {
+    let (head, args) = match part.find('<') {
+        Some(i) => (&part[..i], Some(&part[i..])),
+        None => (part, None),
+    };
+    if head.is_empty()
+        || !head
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '\\'))
+    {
+        return None;
+    }
+    if let Some(args) = args {
+        let lower = head.trim_start_matches('\\').to_ascii_lowercase();
+        if PSEUDO_GENERICS.contains(&lower.as_str()) {
+            return None;
+        }
+        // The first `<` must close exactly at the end of the part.
+        let mut depth = 0usize;
+        for (i, c) in args.char_indices() {
+            match c {
+                '<' => depth += 1,
+                '>' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 && i + 1 != args.len() {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+    }
+    Some(head)
+}
+
 /// The one class a documented type names, or `None`. Accepts `Foo`, `\A\Foo`,
-/// `?Foo`, `Foo|null` and `null|Foo`. Everything else is unknown on purpose:
-/// several non-null alternatives (`Foo|Bar`, `Foo|false`), intersections,
-/// generics, arrays (`Foo[]`), shapes and a bare `null`.
+/// `?Foo`, `Foo|null`, `null|Foo`, `Foo|false`, `Foo|null|false` and a class with
+/// generic arguments (`Collection<int, Foo>` owns `Collection`). Everything
+/// else is unknown on purpose: several other alternatives (`Foo|Bar`),
+/// intersections, arrays (`Foo[]`, `array<int, Foo>`, `list<Foo>`), shapes,
+/// parenthesised types and a bare `null` or `false`.
 pub fn single_class(raw: &str) -> Option<String> {
     let raw = raw.trim();
     let raw = raw.strip_prefix('?').unwrap_or(raw);
-    let mut parts = raw
-        .split('|')
-        .map(str::trim)
-        .filter(|part| !part.eq_ignore_ascii_case("null"));
-    let name = parts.next()?;
-    if parts.next().is_some() {
+    let mut classes = split_union(raw)?.into_iter().filter(|part| {
+        !part.eq_ignore_ascii_case("null") && !part.eq_ignore_ascii_case("false")
+    });
+    let part = classes.next()?;
+    if classes.next().is_some() {
         return None;
     }
-    (!name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '\\')))
-    .then(|| name.to_owned())
+    class_name(part).map(str::to_owned)
 }
 
 #[cfg(test)]
@@ -216,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn single_class_accepts_one_class_with_optional_null() {
+    fn single_class_accepts_one_class_with_null_false_and_generics() {
         for (raw, want) in [
             ("Foo", Some("Foo")),
             ("\\App\\Foo", Some("\\App\\Foo")),
@@ -224,6 +290,14 @@ mod tests {
             ("Foo|null", Some("Foo")),
             ("null|Foo", Some("Foo")),
             ("NULL|Foo", Some("Foo")),
+            ("Foo|false", Some("Foo")),
+            ("false|Foo", Some("Foo")),
+            ("Foo|null|false", Some("Foo")),
+            ("Collection<int, Foo>", Some("Collection")),
+            ("\\Illuminate\\Support\\Collection<int, User>|null", Some("\\Illuminate\\Support\\Collection")),
+            ("Map<string, A|B>", Some("Map")),
+            ("Map<string, A|B>|false", Some("Map")),
+            ("Foo<Bar<int>>", Some("Foo")),
         ] {
             assert_eq!(single_class(raw).as_deref(), want, "{raw}");
         }
@@ -233,12 +307,21 @@ mod tests {
     fn single_class_refuses_what_it_cannot_own() {
         for raw in [
             "Foo|Bar",
-            "Foo|false",
             "Foo&Bar",
             "Foo[]",
+            "Foo<int>[]",
+            "Foo<A><B>",
+            "Foo<int",
+            "Foo|Bar<int>",
             "array<int, Foo>",
-            "Collection<int, Foo>",
+            "\\array<int, Foo>",
+            "list<Foo>",
+            "iterable<Foo>",
+            "int<0, 5>",
+            "class-string<Foo>",
             "array{a: int}",
+            "false",
+            "false|null",
             "(Foo|null)",
             "null",
             "",
