@@ -1,0 +1,18 @@
+name: cargo-deny
+
+# Manual only, like the other heavy jobs. Reports advisories, licenses,
+# bans and sources for the lockfile on the dispatched ref. Publishes nothing.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources

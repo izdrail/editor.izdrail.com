@@ -1,3 +1,15 @@
+[graph]
+# The Linux desktop build is the shipped target. Windows/macOS-only crates
+# (and their advisories) are out of scope for the gate.
+targets = ["x86_64-unknown-linux-gnu"]
+
+[advisories]
+# Unmaintained crates are reported for workspace direct dependencies only.
+# Transitive ones (chrono, im) are tracked in docs, not gate failures.
+unmaintained = "workspace"
+# Vulnerabilities are never ignored here. Fix them by bumping the lock.
+ignore = []
+
 [licenses]
 # use SPDX short identifiers
 allow = [
@@ -10,6 +22,12 @@ allow = [
   "ISC",
   "MIT",
   "MPL-2.0",
+  "Unicode-3.0",
   "Unicode-DFS-2016",
   "Zlib",
 ]
+
+[licenses.private]
+# Unpublished in-repo path crates (for example lexilla-rs) carry no
+# license field. They are ours; do not fail the gate on them.
+ignore = true
