@@ -77,6 +77,9 @@ impl Vsix {
                 .find(|i| {
                     self.archive
                         .name_for_index(*i)
+                        // zip 9: the name is a ZipResult<Cow<str>> (bad encodings
+                        // are errors, not matches).
+                        .and_then(|n| n.ok())
                         .map(|n| n.eq_ignore_ascii_case(&name))
                         .unwrap_or(false)
                 })
