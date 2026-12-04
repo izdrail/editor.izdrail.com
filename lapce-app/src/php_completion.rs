@@ -305,10 +305,13 @@ pub fn candidates(
                 data: request.revision.map(|revision| serde_json::json!({"native_php_revision": revision})),
                 sort_text: Some(format!("php:{}:{}", declaration_priority(request, &s), s.qualified)),
                 detail: Some(format!(
-                    "native PHP: {} ({}){}",
+                    // The popup truncates long details, so the marker goes
+                    // before the path. native_qualified() reads up to the
+                    // first " (", so the qualified name is unaffected.
+                    "native PHP: {}{} ({})",
                     s.qualified,
-                    display_path(request, &s).display(),
-                    if s.attributes.iter().any(|a| a == "phpdoc:member") { " documented" } else { "" }
+                    if s.attributes.iter().any(|a| a == "phpdoc:member") { " (documented)" } else { "" },
+                    display_path(request, &s).display()
                 )),
                 ..Default::default()
             })
@@ -840,9 +843,9 @@ mod phpdoc_member_tests {
         );
         assert_eq!(rows.len(), 2, "{rows:?}");
         let id = rows.iter().find(|r| r.0 == "id").unwrap();
-        assert!(id.1.as_deref().unwrap().ends_with(" documented"));
+        assert!(id.1.as_deref().unwrap().contains(" (documented) ("));
         let label = rows.iter().find(|r| r.0 == "label").unwrap();
-        assert!(!label.1.as_deref().unwrap().ends_with(" documented"));
+        assert!(!label.1.as_deref().unwrap().contains("(documented)"));
     }
     #[test]
     fn method_names_fold_case_property_names_do_not() {
