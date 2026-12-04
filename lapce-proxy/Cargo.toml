@@ -9,6 +9,8 @@ rust-version = { workspace = true }
 [dependencies]
 lapce-ai = { path = "../lapce-ai" }
 alacritty_terminal = { workspace = true }
+# alacritty_terminal/rustix-openpty need rustix 0.38 with std; without this, building lapce-proxy alone (CI per-package) drops the feature
+rustix-std = { package = "rustix", version = "0.38.32", default-features = false, features = ["std"] }
 anyhow             = { workspace = true }
 clap               = { workspace = true }
 crossbeam-channel  = { workspace = true }

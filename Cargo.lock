@@ -4134,6 +4134,7 @@ dependencies = [
  "psp-types",
  "regex",
  "reqwest",
+ "rustix 0.38.32",
  "serde",
  "serde_json",
  "sha2",
