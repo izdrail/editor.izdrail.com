@@ -125,6 +125,34 @@ fn documented_member(text: &str, name: &str) -> Option<String> {
     None
 }
 
+/// Hover for `$this->name` from project-index symbols of the owner and its
+/// ancestors (inherited, trait and docblock members). Exact name only:
+/// methods ignore case, properties do not. A real member wins over a
+/// documented one; the first match in index order wins otherwise.
+pub fn index_help(name: &str, symbols: &[lapce_rpc::proxy::PhpIndexSymbol]) -> Option<String> {
+    let hit = |s: &&lapce_rpc::proxy::PhpIndexSymbol| match s.kind.as_str() {
+        "method" => s.name.eq_ignore_ascii_case(name),
+        "property" => s.name.trim_start_matches('$') == name,
+        _ => false,
+    };
+    let documented = |s: &lapce_rpc::proxy::PhpIndexSymbol| s.attributes.iter().any(|a| a == "phpdoc:member");
+    let s = symbols
+        .iter()
+        .filter(hit)
+        .min_by_key(|s| documented(s))?;
+    let owner = s.container.as_deref().unwrap_or("");
+    let vis = s.visibility.as_deref().unwrap_or("public");
+    let stat = if s.is_static { " static" } else { "" };
+    let what = if documented(s) { "documented " } else { "" };
+    Some(format!(
+        "**{what}{vis}{stat} {}** `{owner}::{}`\n\n{}:{}",
+        s.kind,
+        s.name,
+        s.path.display(),
+        s.line + 1
+    ))
+}
+
 /// Markdown for the hover on `$this->name`, from the file's own text.
 pub fn help(text: &str, line: &str, col: usize) -> Option<String> {
     if text.len() > MAX {
@@ -255,6 +283,40 @@ mod tests {
         assert!(h.contains("**property** `email`") && !h.contains("documented"), "{h}");
         assert!(help(text, "$this->nothing", 9).is_none());
         assert!(help("<?php /* @property int $a */ class A {}", "$this->a", 9).is_none());
+    }
+
+    #[test]
+    fn index_hover_prefers_real_members_and_matches_exactly() {
+        let sym = |name: &str, kind: &str, container: &str, attrs: &[&str]| lapce_rpc::proxy::PhpIndexSymbol {
+            path: "src/Base.php".into(),
+            name: name.into(),
+            qualified: format!("{container}::{name}"),
+            kind: kind.into(),
+            namespace: "App".into(),
+            container: Some(container.into()),
+            visibility: Some("protected".into()),
+            is_static: false,
+            alias: None,
+            target: None,
+            attributes: attrs.iter().map(|a| a.to_string()).collect(),
+            byte: 0,
+            end: 0,
+            line: 11,
+            column: 0,
+        };
+        let symbols = vec![
+            sym("helper", "method", "App\\Child", &["phpdoc:member"]),
+            sym("Helper", "method", "App\\Base", &[]),
+            sym("$id", "property", "App\\Base", &[]),
+            sym("identity", "method", "App\\Base", &[]),
+        ];
+        let h = index_help("helper", &symbols).unwrap();
+        assert!(h.contains("protected method") && h.contains("App\\Base::Helper") && !h.contains("documented"), "{h}");
+        assert!(h.contains("src/Base.php:12"), "{h}");
+        assert!(index_help("id", &symbols).unwrap().contains("property"));
+        assert!(index_help("ident", &symbols).is_none(), "exact match only");
+        let only_doc = vec![sym("score", "property", "App\\C", &["phpdoc:member"])];
+        assert!(index_help("score", &only_doc).unwrap().contains("documented"));
     }
 
     #[test]
