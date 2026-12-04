@@ -375,6 +375,12 @@ pub fn scan_laravel(
     if laravel {
         super::laravel::enrich(tree.root_node(), source, &mut scanner.out, cancel);
     }
+    super::phpdoc_members::enrich(
+        tree.root_node(),
+        source,
+        &mut scanner.out,
+        cancel,
+    );
     if cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }

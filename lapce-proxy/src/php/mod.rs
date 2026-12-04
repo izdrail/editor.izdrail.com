@@ -740,6 +740,44 @@ mod tests {
         assert_eq!(symbols[0].name, "inherited");
     }
     #[test]
+    fn documented_members_come_with_owner_and_ancestors_only() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("p");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("A.php"), "<?php namespace App; class Base { public function helper() {} } /** @method string helper()\n * @method string label()\n * @property int $id */ class Child extends Base {} class Other { public function label() {} public $id; }").unwrap();
+        let manager = Manager::start(root, t.path().join("cache"));
+        wait_ready(&manager);
+        let (_, symbols) = manager.completion_query(
+            "",
+            &["method".into(), "property".into()],
+            Some("App\\Child"),
+            Some(false),
+            false,
+            100,
+        );
+        let owned = |container: &str, name: &str| {
+            symbols
+                .iter()
+                .any(|s| s.container.as_deref() == Some(container) && s.name == name)
+        };
+        let documented = |name: &str| {
+            symbols.iter().any(|s| {
+                s.name == name && s.attributes.iter().any(|a| a == "phpdoc:member")
+            })
+        };
+        assert!(
+            documented("label") && documented("$id") && documented("helper"),
+            "{symbols:?}"
+        );
+        // The ancestor's real member is returned with it, for the app to win.
+        assert!(owned("App\\Base", "helper"), "{symbols:?}");
+        // An unrelated class's real members are never returned for Child.
+        assert!(
+            !owned("App\\Other", "label") && !owned("App\\Other", "$id"),
+            "{symbols:?}"
+        );
+    }
+    #[test]
     fn restart_and_ignored_watcher_pipeline() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("p");
@@ -833,5 +871,4 @@ mod tests {
         let (_, default) = manager.completion_query("", &["class".into()], None, None, false, 1);
         assert_eq!(default[0].qualified, "Vendor\\A");
     }
-
 }
