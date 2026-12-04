@@ -78,25 +78,10 @@ fn type_text(raw: &str, confidence: Confidence) -> Option<Type> {
         confidence,
     })
 }
-fn param_doc(comment: &str, tag: &str, name: Option<&str>) -> Option<Type> {
-    for line in comment.lines() {
-        let line = line
-            .trim()
-            .trim_start_matches('/')
-            .trim_start_matches('*')
-            .trim();
-        if let Some(rest) = line.strip_prefix(tag) {
-            if !rest.starts_with(char::is_whitespace) {
-                continue;
-            }
-            let mut words = rest.split_whitespace();
-            let ty = words.next()?;
-            if name.is_none() || words.next() == name {
-                return type_text(ty, Confidence::Documented);
-            }
-        }
-    }
-    None
+/// A documented type as a member-lookup owner: one class, optionally nullable.
+fn doc_type(raw: &str) -> Option<Type> {
+    crate::phpdoc::single_class(raw)
+        .and_then(|name| type_text(&name, Confidence::Documented))
 }
 fn doc_before(n: Node, rope: &Rope) -> String {
     n.prev_named_sibling()
@@ -238,7 +223,9 @@ fn analyze_scope(
         return_type: n
             .child_by_field_name("return_type")
             .and_then(|t| type_text(&text(t, rope), Confidence::Declared))
-            .or_else(|| param_doc(&doc, "@return", None)),
+            .or_else(|| {
+                crate::phpdoc::return_type(&doc).and_then(|raw| doc_type(&raw))
+            }),
         diagnostics: vec![],
         dynamic: false,
         signature,
@@ -252,7 +239,10 @@ fn analyze_scope(
                 let ty = p
                     .child_by_field_name("type")
                     .and_then(|t| type_text(&text(t, rope), Confidence::Declared))
-                    .or_else(|| param_doc(&doc, "@param", Some(&name_text)));
+                    .or_else(|| {
+                        crate::phpdoc::param_type(&doc, &name_text)
+                            .and_then(|raw| doc_type(&raw))
+                    });
                 scope.bindings.push(Binding {
                     name: name_text,
                     range: name.byte_range(),
@@ -625,8 +615,12 @@ fn analyze_scope(
         let comment = doc_before(a, rope);
         let statement_doc =
             a.parent().map(|p| doc_before(p, rope)).unwrap_or_default();
-        let documented = param_doc(&comment, "@var", Some(&name))
-            .or_else(|| param_doc(&statement_doc, "@var", Some(&name)));
+        let documented = crate::phpdoc::var_type(&comment, &name)
+            .and_then(|raw| doc_type(&raw))
+            .or_else(|| {
+                crate::phpdoc::var_type(&statement_doc, &name)
+                    .and_then(|raw| doc_type(&raw))
+            });
         let inferred = right.and_then(|r| match r.kind() {
             "object_creation_expression" => child_nodes(r)
                 .into_iter()
@@ -781,6 +775,27 @@ mod tests {
         assert!(a.diagnostics().any(|d| d.code == "unused-local"));
         assert!(a.diagnostics().any(|d| d.code == "undefined-local"));
         assert!(a.diagnostics().any(|d| d.code == "unreachable"));
+    }
+    #[test]
+    fn documented_types_cover_nullable_unnamed_var_and_precise_tags() {
+        let s = "<?php /**\n * @param ?Account $a\n * @param Team|null $t\n * @param Foo|Bar $u\n * @param array<int, string> $items\n * @param Plain $p\n * @phpstan-param Precise $p\n * @return Receipt|null\n */ function run($a, $t, $u, $items, $p) { /** @var Order */ $order = find(); /** @var Other $x */ $y = find(); return 1; }";
+        let d = document(s);
+        let at = s.rfind("return 1").unwrap();
+        let b = d.analysis.bindings_at(at);
+        let doc = |k: &str| {
+            b[k].ty
+                .as_ref()
+                .map(|t| (t.name.clone(), t.confidence))
+        };
+        assert_eq!(doc("$a"), Some(("Account".to_string(), Confidence::Documented)));
+        assert_eq!(doc("$t"), Some(("Team".to_string(), Confidence::Documented)));
+        assert_eq!(doc("$u"), None);
+        assert_eq!(doc("$items"), None);
+        assert_eq!(doc("$p"), Some(("Precise".to_string(), Confidence::Documented)));
+        assert_eq!(doc("$order"), Some(("Order".to_string(), Confidence::Documented)));
+        assert_eq!(doc("$y"), None);
+        let scope = d.analysis.scope_at(at).unwrap();
+        assert_eq!(scope.return_type.as_ref().unwrap().name, "Receipt");
     }
     #[test]
     fn nested_scopes_are_separate_and_captures_explicit() {
