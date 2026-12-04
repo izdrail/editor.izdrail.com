@@ -9,6 +9,10 @@
 //! - for Eloquent models, where `name` appears in `$fillable`, `$guarded`,
 //!   `$hidden`, `$visible`, `$appends`, `$dates` or `$casts` (with its cast).
 //!
+//! - a member documented in a class docblock (`@property`, `@property-read`,
+//!   `@property-write`, `@method`), shown as documented. A real declaration
+//!   with the same name wins.
+//!
 //! Inherited members and traits are not searched. Static text scan.
 
 /// Only PHP syntax paths get same-file member fallback, never Blade templates.
@@ -80,6 +84,47 @@ fn model_notes(text: &str, name: &str) -> Vec<String> {
     notes
 }
 
+/// The class-docblock member called `name`: properties match exactly, methods
+/// ignore case. The first docblock in the file that documents it wins.
+fn documented_member(text: &str, name: &str) -> Option<String> {
+    use lapce_php::phpdoc::{MemberKind, class_members};
+    let mut rest = text;
+    let mut blocks = 0;
+    while let Some(start) = rest.find("/**") {
+        blocks += 1;
+        if blocks > 2000 {
+            break;
+        }
+        let tail = &rest[start..];
+        let end = tail.find("*/").map(|e| e + 2).unwrap_or(tail.len());
+        for m in class_members(&tail[..end]) {
+            let hit = match m.kind {
+                MemberKind::Property => m.name == name,
+                MemberKind::Method => m.name.eq_ignore_ascii_case(name),
+            };
+            if !hit {
+                continue;
+            }
+            let (kind, shown) = match m.kind {
+                MemberKind::Property => ("property", format!("${}", m.name)),
+                MemberKind::Method => ("method", format!("{}()", m.name)),
+            };
+            let ty = m.ty.as_deref().map(|t| format!(": {t}")).unwrap_or_default();
+            let mode = match (m.kind, m.is_static, m.readable, m.writable) {
+                (MemberKind::Method, true, ..) => " (static)",
+                (MemberKind::Property, _, true, false) => " (read-only)",
+                (MemberKind::Property, _, false, true) => " (write-only)",
+                _ => "",
+            };
+            return Some(format!(
+                "**documented {kind}** `{shown}`{ty}{mode}\n\nDeclared in a class docblock (`@property` / `@method`), not in code."
+            ));
+        }
+        rest = &tail[end.min(tail.len())..];
+    }
+    None
+}
+
 /// Markdown for the hover on `$this->name`, from the file's own text.
 pub fn help(text: &str, line: &str, col: usize) -> Option<String> {
     if text.len() > MAX {
@@ -117,9 +162,14 @@ pub fn help(text: &str, line: &str, col: usize) -> Option<String> {
     let notes = model_notes(text, name);
     let (n, method) = match found {
         Some(f) => f,
-        None if notes.is_empty() => return None,
         None => {
-            return Some(format!("`$this->{name}`\n\n{}", notes.join("\n")));
+            let documented = documented_member(text, name);
+            return match (documented, notes.is_empty()) {
+                (Some(d), true) => Some(d),
+                (Some(d), false) => Some(format!("{d}\n\n{}", notes.join("\n"))),
+                (None, true) => None,
+                (None, false) => Some(format!("`$this->{name}`\n\n{}", notes.join("\n"))),
+            };
         }
     };
     // Attribute lines directly above (`#[Computed]`).
@@ -188,6 +238,23 @@ mod tests {
         let h = help(MODEL, "$this->name", 9).unwrap();
         assert!(h.contains("in `$fillable`"), "{h}");
         assert!(help(MODEL, "$this->nothing", 9).is_none());
+    }
+
+    #[test]
+    fn documented_members_hover_and_real_declarations_win() {
+        let text = "<?php\n/**\n * @property int $score\n * @property-read string $tag\n * @method static self make()\n * @method string Label()\n * @property string $email\n */\nclass P\n{\n    public string $email = '';\n}\n";
+        let h = help(text, "$this->score", 9).unwrap();
+        assert!(h.contains("documented property") && h.contains("`$score`: int"), "{h}");
+        let h = help(text, "$this->tag", 9).unwrap();
+        assert!(h.contains("(read-only)"), "{h}");
+        let h = help(text, "$this->label", 9).unwrap();
+        assert!(h.contains("documented method") && h.contains("`Label()`: string"), "{h}");
+        let h = help(text, "$this->make", 9).unwrap();
+        assert!(h.contains("(static)"), "{h}");
+        let h = help(text, "$this->email", 9).unwrap();
+        assert!(h.contains("**property** `email`") && !h.contains("documented"), "{h}");
+        assert!(help(text, "$this->nothing", 9).is_none());
+        assert!(help("<?php /* @property int $a */ class A {}", "$this->a", 9).is_none());
     }
 
     #[test]
