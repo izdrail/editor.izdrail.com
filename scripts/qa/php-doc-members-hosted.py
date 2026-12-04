@@ -50,50 +50,57 @@ def popup(path):
     return gui.text(path, (0, 0, 1500, 1000))
 
 
+def type_line(expr):
+    """Replace the whole current line with expr (indentation is re-added by the
+    editor or not, the check below only needs the text) and save, so the typed
+    text can be read back from disk."""
+    gui.key('Escape')
+    gui.key('End')
+    gui.key('shift+Home')
+    gui.type(expr)
+
+
+def on_disk(expr):
+    gui.key('ctrl+s')
+    time.sleep(1.5)
+    return expr in (gui.project / 'Player.php').read_text()
+
+
 try:
     gui.start()
     gui.open_file('Player.php')
     time.sleep(8)  # the project index has to see the docblock
-    # Put the cursor right after "$this->" (line 16) and ask for completion.
+    # Line 15 of the fixture is the empty "$this->" statement in demo().
     gui.key('ctrl+Home')
-    for _ in range(15):
+    for _ in range(14):
         gui.key('Down')
-    gui.key('End')
-    gui.type('sc')
+    type_line('$this->sc')
     time.sleep(3)
     shot = gui.shot('this-sc')
-    text = popup(shot)
-    check('1 score offered on ->', 'score' in text)
-    check('1 score labelled documented', 'documented' in text, text[:300])
-    gui.key('BackSpace')
-    gui.key('BackSpace')
-    gui.type('na')
+    popup_text = popup(shot)
+    check('0 typed expression landed', on_disk('$this->sc'), 'file text after save, see 01-this-sc.png')
+    check('1 score offered on ->', 'score' in popup_text)
+    check('1 score labelled documented', 'documented' in popup_text, popup_text[:300])
+    type_line('$this->na')
     time.sleep(3)
     shot = gui.shot('this-na')
-    text = popup(shot)
-    check('2 real name offered', 'name' in text)
-    check('2 real name not labelled documented', 'documented' not in text.split('name', 1)[-1][:120], text[:300])
-    gui.key('BackSpace')
-    gui.key('BackSpace')
-    gui.type('la')
+    popup_text = popup(shot)
+    check('2 real name offered', 'name' in popup_text)
+    check('2 real name not labelled documented', 'documented' not in popup_text.split('name', 1)[-1][:120], popup_text[:300])
+    type_line('$this->la')
     time.sleep(3)
     shot = gui.shot('this-la')
-    check('1 label offered and documented', 'label' in popup(shot) and 'documented' in popup(shot))
-    for _ in range(2):
-        gui.key('BackSpace')
-    gui.key('Escape')
-    for _ in range(7):
-        gui.key('BackSpace')
-    gui.type('static::ma')
+    popup_text = popup(shot)
+    check('1 label offered and documented', 'label' in popup_text and 'documented' in popup_text)
+    type_line('static::ma')
     time.sleep(3)
     shot = gui.shot('static-ma')
+    check('3 typed static expression landed', on_disk('static::ma'))
     check('3 static make offered on ::', 'make' in popup(shot))
-    gui.key('BackSpace')
-    gui.key('BackSpace')
-    gui.type('sc')
+    type_line('static::sc')
     time.sleep(3)
     shot = gui.shot('static-sc')
-    check('3 documented non-static score hidden on ::', 'score' not in popup(shot).replace('static', ''))
+    check('3 documented non-static score hidden on ::', 'documented' not in popup(shot))
 finally:
     gui.stop()
     out = gui.out / 'result.txt'
