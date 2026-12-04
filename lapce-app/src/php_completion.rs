@@ -126,6 +126,13 @@ fn symbols_alias_qualified(symbols: &[PhpIndexSymbol], qualified: &str) -> bool 
             && s.attributes.iter().any(|a| a == "laravel:local-scope")
     })
 }
+fn shadow_key(s: &PhpIndexSymbol) -> (bool, String) {
+    if s.kind == "method" {
+        (true, s.name.to_lowercase())
+    } else {
+        (false, s.name.trim_start_matches('$').to_owned())
+    }
+}
 pub fn candidates(
     request: &Request,
     symbols: Vec<PhpIndexSymbol>,
@@ -161,6 +168,22 @@ pub fn candidates(
         .cloned()
         .collect::<Vec<_>>();
     symbols.extend(locals);
+    // Member-context symbols come from the proxy already restricted to the
+    // owner and its ancestors (completion_query_scoped), plus unsaved members
+    // of the owner itself, so a same-name member of an unrelated class never
+    // reaches this point. Methods fold case; properties are case-sensitive.
+    // Documented (@property/@method) members never shadow a real member of
+    // the same name and kind, including one inherited from a parent class.
+    let documented =
+        |s: &PhpIndexSymbol| s.attributes.iter().any(|a| a == "phpdoc:member");
+    let real = symbols
+        .iter()
+        .filter(|s| {
+            matches!(s.kind.as_str(), "method" | "property") && !documented(s)
+        })
+        .map(|s| shadow_key(s))
+        .collect::<std::collections::BTreeSet<_>>();
+    symbols.retain(|s| !documented(s) || !real.contains(&shadow_key(s)));
     let local_class_names = symbols.iter().filter(|symbol| request.import_context.is_some() && class_position(request) && symbol.namespace.eq_ignore_ascii_case(&request.current_namespace)
         && matches!(symbol.kind.as_str(), "class" | "interface" | "trait" | "enum"))
         .map(|symbol| symbol.name.to_lowercase()).collect::<std::collections::BTreeSet<_>>();
@@ -281,7 +304,12 @@ pub fn candidates(
                 additional_text_edits,
                 data: request.revision.map(|revision| serde_json::json!({"native_php_revision": revision})),
                 sort_text: Some(format!("php:{}:{}", declaration_priority(request, &s), s.qualified)),
-                detail: Some(format!("native PHP: {} ({})", s.qualified, display_path(request, &s).display())),
+                detail: Some(format!(
+                    "native PHP: {} ({}){}",
+                    s.qualified,
+                    display_path(request, &s).display(),
+                    if s.attributes.iter().any(|a| a == "phpdoc:member") { " documented" } else { "" }
+                )),
                 ..Default::default()
             })
         })
@@ -774,4 +802,75 @@ mod session_tests {
         }
     }
 
+}
+
+#[cfg(test)]
+mod phpdoc_member_tests {
+    use super::*;
+    fn doc(name: &str, kind: &str, is_static: bool) -> PhpIndexSymbol {
+        let mut s = super::tests::symbol(name, kind, Some("App\\C"), is_static);
+        s.attributes = vec!["phpdoc:member".into()];
+        s
+    }
+    fn labels(
+        context: CursorContext,
+        symbols: Vec<PhpIndexSymbol>,
+    ) -> Vec<(String, Option<String>)> {
+        let request = Request {
+            context: Some(context),
+            owner: Some("App\\C".into()),
+            ..Default::default()
+        };
+        let mut rows = candidates(&request, symbols)
+            .into_iter()
+            .map(|i| (i.label, i.detail))
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    }
+    #[test]
+    fn documented_members_are_labelled_and_real_members_win() {
+        let rows = labels(
+            CursorContext::InstanceMember,
+            vec![
+                doc("$id", "property", false),
+                doc("label", "method", false),
+                super::tests::symbol("label", "method", Some("App\\Base"), false),
+            ],
+        );
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        let id = rows.iter().find(|r| r.0 == "id").unwrap();
+        assert!(id.1.as_deref().unwrap().ends_with(" documented"));
+        let label = rows.iter().find(|r| r.0 == "label").unwrap();
+        assert!(!label.1.as_deref().unwrap().ends_with(" documented"));
+    }
+    #[test]
+    fn method_names_fold_case_property_names_do_not() {
+        let rows = labels(
+            CursorContext::InstanceMember,
+            vec![
+                doc("Label", "method", false),
+                super::tests::symbol("label", "method", Some("App\\Base"), false),
+                doc("$Id", "property", false),
+                super::tests::symbol("$id", "property", Some("App\\Base"), false),
+            ],
+        );
+        let names = rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>();
+        assert_eq!(names, vec!["Id", "id", "label"], "{rows:?}");
+    }
+    #[test]
+    fn static_context_offers_only_documented_static_methods() {
+        let rows = labels(
+            CursorContext::StaticMember,
+            vec![
+                doc("$id", "property", false),
+                doc("name", "method", false),
+                doc("make", "method", true),
+            ],
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            vec!["make"]
+        );
+    }
 }

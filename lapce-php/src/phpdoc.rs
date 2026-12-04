@@ -6,6 +6,9 @@
 //! is read whole even when it holds spaces inside brackets
 //! (`array<int, string> $items`). Parameter names may carry `&` or `...`.
 //!
+//! Class docblocks: [`class_members`] reads `@property`, `@property-read`,
+//! `@property-write` and `@method` into [`DocMember`] values.
+//!
 //! A documented type only becomes an owner for member lookup through
 //! [`single_class`]: one class, optionally nullable or `|false`, with generic
 //! arguments dropped (`Collection<int, User>` owns `Collection`). Unions of
@@ -224,6 +227,233 @@ pub fn single_class(raw: &str) -> Option<String> {
         return None;
     }
     class_name(part).map(str::to_owned)
+}
+
+/// What a class-level `@property` or `@method` tag declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberKind {
+    Property,
+    Method,
+}
+
+/// A member declared in a class docblock by `@property[-read|-write]` or
+/// `@method`. These are documented, never real: a consumer must let real
+/// members win a name clash and tag these as documented.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocMember {
+    pub kind: MemberKind,
+    /// Member name without `$` (properties) or parameter list (methods).
+    pub name: String,
+    /// Raw type text: the property type or the method return type.
+    pub ty: Option<String>,
+    /// `@method static ...`. Always false for properties.
+    pub is_static: bool,
+    /// `@property` and `@property-read` can be read.
+    pub readable: bool,
+    /// `@property` and `@property-write` can be written.
+    pub writable: bool,
+    /// Written as `@psalm-...` or `@phpstan-...`.
+    pub precise: bool,
+}
+
+impl DocMember {
+    /// The member's type as a member-lookup owner, by [`single_class`].
+    /// `self` and `static` come back as written; the caller resolves them.
+    pub fn owner(&self) -> Option<String> {
+        self.ty.as_deref().and_then(single_class)
+    }
+
+    /// Whether to offer this member. `->` access offers every documented
+    /// member. `::` access offers only methods tagged `static`.
+    pub fn offered_for(&self, static_access: bool) -> bool {
+        !static_access || (self.kind == MemberKind::Method && self.is_static)
+    }
+}
+
+fn member_name(word: &str) -> Option<&str> {
+    let mut chars = word.chars();
+    let first = chars.next()?;
+    ((first.is_alphabetic() || first == '_')
+        && chars.all(|c| c.is_alphanumeric() || c == '_'))
+    .then_some(word)
+}
+
+/// `@property[-read|-write] [Type] $name [description]`.
+fn property_member(
+    rest: &str,
+    readable: bool,
+    writable: bool,
+    precise: bool,
+) -> Option<DocMember> {
+    let (first, after) = split_type(rest)?;
+    let (ty, name) = if first.starts_with('$') {
+        (None, first)
+    } else {
+        (Some(first), after.split_whitespace().next()?)
+    };
+    let name = name.strip_prefix('$').and_then(member_name)?;
+    Some(DocMember {
+        kind: MemberKind::Property,
+        name: name.to_owned(),
+        ty: ty.map(str::to_owned),
+        is_static: false,
+        readable,
+        writable,
+        precise,
+    })
+}
+
+/// `@method [static] [ReturnType] name(params) [description]`. A leading type
+/// that itself holds parentheses (`Closure(int): void`) is not read: the
+/// member is skipped rather than guessed.
+fn method_member(rest: &str, precise: bool) -> Option<DocMember> {
+    let mut rest = rest.trim_start();
+    let mut is_static = false;
+    if let Some(after) = rest.strip_prefix("static") {
+        if after.starts_with(char::is_whitespace) {
+            is_static = true;
+            rest = after.trim_start();
+        }
+    }
+    let (first, after) = split_type(rest)?;
+    let (ty, name) = match first.find('(') {
+        Some(paren) => {
+            // `name(params)` with no return type.
+            if !first.ends_with(')') {
+                return None;
+            }
+            (None, &first[..paren])
+        }
+        None => {
+            let after = after.trim_start();
+            let paren = after.find('(')?;
+            (Some(first), after[..paren].trim_end())
+        }
+    };
+    let name = member_name(name)?;
+    Some(DocMember {
+        kind: MemberKind::Method,
+        name: name.to_owned(),
+        ty: ty.map(str::to_owned),
+        is_static,
+        readable: false,
+        writable: false,
+        precise,
+    })
+}
+
+/// Every `@property` and `@method` member in a class docblock, in source
+/// order. A `@psalm-`/`@phpstan-` tag replaces the plain one of the same kind
+/// and name; otherwise the first tag wins. Tags that cannot be read are skipped.
+pub fn class_members(comment: &str) -> Vec<DocMember> {
+    let mut members: Vec<DocMember> = Vec::new();
+    for line in comment.lines() {
+        let Some(line) = clean_line(line).strip_prefix('@') else {
+            continue;
+        };
+        let Some(split) = line.find(char::is_whitespace) else {
+            continue;
+        };
+        let (word, rest) = line.split_at(split);
+        let (word, precise) = match word
+            .strip_prefix("psalm-")
+            .or_else(|| word.strip_prefix("phpstan-"))
+        {
+            Some(plain) => (plain, true),
+            None => (word, false),
+        };
+        let member = match word {
+            "property" => property_member(rest, true, true, precise),
+            "property-read" => property_member(rest, true, false, precise),
+            "property-write" => property_member(rest, false, true, precise),
+            "method" => method_member(rest, precise),
+            _ => None,
+        };
+        let Some(member) = member else { continue };
+        match members
+            .iter_mut()
+            .find(|m| m.kind == member.kind && m.name == member.name)
+        {
+            Some(old) if member.precise && !old.precise => *old = member,
+            Some(_) => {}
+            None => members.push(member),
+        }
+    }
+    members
+}
+
+#[cfg(test)]
+mod member_tests {
+    use super::*;
+
+    fn m(kind: MemberKind, name: &str, ty: Option<&str>) -> DocMember {
+        DocMember {
+            kind,
+            name: name.into(),
+            ty: ty.map(Into::into),
+            is_static: false,
+            readable: kind == MemberKind::Property,
+            writable: kind == MemberKind::Property,
+            precise: false,
+        }
+    }
+
+    #[test]
+    fn properties_read_write_and_untyped() {
+        let doc = "/**\n * @property int $id\n * @property-read ?User $owner Who owns it\n * @property-write Collection<int, Tag> $tags\n * @property $loose\n * @property bad\n */";
+        let got = class_members(doc);
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0], m(MemberKind::Property, "id", Some("int")));
+        assert_eq!(got[1].name, "owner");
+        assert!(got[1].readable && !got[1].writable);
+        assert_eq!(got[1].owner().as_deref(), Some("User"));
+        assert!(!got[2].readable && got[2].writable);
+        assert_eq!(got[2].owner().as_deref(), Some("Collection"));
+        assert_eq!(got[3], m(MemberKind::Property, "loose", None));
+    }
+
+    #[test]
+    fn methods_static_untyped_and_unreadable() {
+        let doc = "/**\n * @method static User create(array $attrs = [])\n * @method string getName()\n * @method touch()\n * @method static()\n * @method Closure(int): void hook()\n * @method Foo\n */";
+        let got = class_members(doc);
+        let names: Vec<_> = got.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["create", "getName", "touch", "static"]);
+        assert!(got[0].is_static);
+        assert_eq!(got[0].ty.as_deref(), Some("User"));
+        assert!(!got[1].is_static);
+        assert_eq!(got[1].owner().as_deref(), Some("string"));
+        assert_eq!(got[2].ty, None);
+        assert!(!got[3].is_static && got[3].ty.is_none());
+    }
+
+    #[test]
+    fn precise_tag_wins_and_first_plain_wins() {
+        let doc = "/**\n * @property int $a\n * @property string $a\n * @phpstan-property positive-int $a\n * @method Foo run()\n * @method Bar run()\n */";
+        let got = class_members(doc);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].ty.as_deref(), Some("positive-int"));
+        assert!(got[0].precise);
+        assert_eq!(got[1].ty.as_deref(), Some("Foo"));
+    }
+
+    #[test]
+    fn property_and_method_of_one_name_coexist() {
+        let got = class_members("/** @property int $x\n * @method int x() */");
+        assert_eq!(got.len(), 2);
+    }
+
+    #[test]
+    fn offered_for_follows_static_access_policy() {
+        let got = class_members("/**\n * @property int $p\n * @method static A s()\n * @method B i()\n */");
+        let offered = |static_access| -> Vec<&str> {
+            got.iter()
+                .filter(|x| x.offered_for(static_access))
+                .map(|x| x.name.as_str())
+                .collect()
+        };
+        assert_eq!(offered(false), ["p", "s", "i"]);
+        assert_eq!(offered(true), ["s"]);
+    }
 }
 
 #[cfg(test)]
