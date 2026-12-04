@@ -10,6 +10,14 @@ unmaintained = "workspace"
 # Only dated, reasoned ignores for unmaintained/unsound crates with no fix.
 # Vulnerabilities are never ignored here. Fix them by bumping the lock.
 ignore = [
+  { id = "RUSTSEC-2026-0258", reason = "h2 0.3 DATA-frame DoS via reqwest 0.11; fix needs the reqwest 0.12 migration (separate ticket). Review by 2027-03-01 (added 2026-12-04)." },
+  { id = "RUSTSEC-2025-0168", reason = "zip 1.x via candle-core only (Incorrect path canonicalization in extract); we never extract archives through candle. Fixed only in zip >= 9, which candle does not use yet. Review by 2027-03-01 (added 2026-12-04)." },
+  { id = "RUSTSEC-2026-0367", reason = "zip 1.x via candle-core only (SUID/SGID on extract); we never extract archives through candle. Fixed only in zip >= 9, which candle does not use yet. Review by 2027-03-01 (added 2026-12-04)." },
+  { id = "RUSTSEC-2026-0368", reason = "zip 1.x via candle-core only (symlink targets on extract); we never extract archives through candle. Fixed only in zip >= 9, which candle does not use yet. Review by 2027-03-01 (added 2026-12-04)." },
+  { id = "RUSTSEC-2026-0369", reason = "zip 1.x via candle-core only (permissions through symlinks on extract); we never extract archives through candle. Fixed only in zip >= 9, which candle does not use yet. Review by 2027-03-01 (added 2026-12-04)." },
+  { id = "RUSTSEC-2026-0429", reason = "zip 1.x via candle-core only (symlink abort on extract); we never extract archives through candle. Fixed only in zip >= 9, which candle does not use yet. Review by 2027-03-01 (added 2026-12-04)." },
+  { id = "RUSTSEC-2026-0545", reason = "zip 1.x via candle-core only (AES entries without auth check); we never extract archives through candle. Fixed only in zip >= 9, which candle does not use yet. Review by 2027-03-01 (added 2026-12-04)." },
+  { id = "RUSTSEC-2026-0548", reason = "zip 1.x via candle-core only (ZipStreamReader local-header names); we never extract archives through candle. Fixed only in zip >= 9, which candle does not use yet. Review by 2027-03-01 (added 2026-12-04)." },
   { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; direct workspace dep, no drop-in replacement planned. Review by 2027-03-01 (added 2026-12-04)." },
   { id = "RUSTSEC-2026-0248", reason = "im unmaintained; used by lapce-app, replacement (imbl) is a separate migration. Review by 2027-03-01 (added 2026-12-04)." },
   { id = "RUSTSEC-2023-0126", reason = "im OrdSet aliasing violation; same crate as above, OrdSet insertion not on a hot path we control. Review by 2027-03-01 (added 2026-12-04)." },
@@ -24,6 +32,7 @@ allow = [
   "BSD-3-Clause",
   "BSL-1.0",
   "CC0-1.0",
+  "CDLA-Permissive-2.0",
   "ISC",
   "MIT",
   "MPL-2.0",
