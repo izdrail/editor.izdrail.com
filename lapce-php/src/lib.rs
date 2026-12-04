@@ -1,6 +1,7 @@
 //! Cached PHP structural context. Painting remains in gravity-lex/Lexilla.
 pub mod import;
 pub mod inference;
+pub mod phpdoc;
 pub mod type_slot;
 /// One ABI bridge, shared with lapce-index. No second native runtime.
 pub fn language(php_only: bool) -> tree_sitter::Language {
