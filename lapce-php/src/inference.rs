@@ -778,7 +778,7 @@ mod tests {
     }
     #[test]
     fn documented_types_cover_nullable_unnamed_var_and_precise_tags() {
-        let s = "<?php /**\n * @param ?Account $a\n * @param Team|null $t\n * @param Foo|Bar $u\n * @param array<int, string> $items\n * @param Plain $p\n * @phpstan-param Precise $p\n * @return Receipt|null\n */ function run($a, $t, $u, $items, $p) { /** @var Order */ $order = find(); /** @var Other $x */ $y = find(); return 1; }";
+        let s = "<?php /**\n * @param ?Account $a\n * @param Team|null $t\n * @param Foo|Bar $u\n * @param array<int, string> $items\n * @param Collection<int, User>|null $users\n * @param Plain $p\n * @phpstan-param Precise $p\n * @return Receipt|false\n */ function run($a, $t, $u, $items, $users, $p) { /** @var Order */ $order = find(); /** @var Other $x */ $y = find(); return 1; }";
         let d = document(s);
         let at = s.rfind("return 1").unwrap();
         let b = d.analysis.bindings_at(at);
@@ -791,6 +791,7 @@ mod tests {
         assert_eq!(doc("$t"), Some(("Team".to_string(), Confidence::Documented)));
         assert_eq!(doc("$u"), None);
         assert_eq!(doc("$items"), None);
+        assert_eq!(doc("$users"), Some(("Collection".to_string(), Confidence::Documented)));
         assert_eq!(doc("$p"), Some(("Precise".to_string(), Confidence::Documented)));
         assert_eq!(doc("$order"), Some(("Order".to_string(), Confidence::Documented)));
         assert_eq!(doc("$y"), None);
