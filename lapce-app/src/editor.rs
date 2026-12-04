@@ -6995,6 +6995,52 @@ impl EditorData {
                 })
             })
             .flatten();
+        // `$this->member` with no same-file answer and no server answer:
+        // ask the project index, which also knows inherited, trait and
+        // docblock members. Skipped when the same-file fallback answered.
+        let index_query: Option<(String, String)> = if fallback.is_none()
+            && crate::php_this_hover::supports_path(&path)
+        {
+            (|| {
+                let member = doc.buffer.with_untracked(|buffer| {
+                    let line = buffer.line_of_offset(offset);
+                    let line_text = buffer.line_content(line).to_string();
+                    if line_text.len() > 8192 {
+                        return None;
+                    }
+                    let col = offset - buffer.offset_of_line(line);
+                    crate::php_this_hover::member_at(&line_text, col).map(str::to_owned)
+                })?;
+                let owner = doc.syntax.with_untracked(|s| {
+                    (s.rev == doc.rev())
+                        .then(|| s.current_php_context())
+                        .flatten()
+                        .and_then(|context| context.completion_scope(offset).class)
+                })?;
+                Some((owner, member))
+            })()
+        } else {
+            None
+        };
+        let index_proxy = self.common.proxy.clone();
+        let index_doc = doc.clone();
+        let index_rev = doc.rev();
+        let index_hover = self.common.hover.clone();
+        let send_index = create_ext_action(self.scope, move |md: String| {
+            if index_doc.rev() != index_rev
+                || !crate::hover::response_is_current(
+                    request_id,
+                    index_hover.request_id.get_untracked(),
+                )
+            {
+                return;
+            }
+            let content = parse_markdown(&md, 1.8, &config.get_untracked());
+            index_hover.content.set(content);
+            index_hover.offset.set(display_offset);
+            index_hover.editor_id.set(editor_id);
+            index_hover.active.set(true);
+        });
         let send = create_ext_action(self.scope, move |resp| {
             if !request_current() {
                 return;
@@ -7018,7 +7064,35 @@ impl EditorData {
             let content = match (lsp_content, fallback) {
                 (Some(c), _) if !c.is_empty() => c,
                 (_, Some(md)) => parse_markdown(&md, 1.8, &config.get_untracked()),
-                _ => return,
+                _ => {
+                    if let Some((owner, member)) = index_query {
+                        index_proxy.request_async(
+                            lapce_rpc::proxy::ProxyRequest::PhpCompletionQuery {
+                                preferred_namespace: None,
+                                preferred_imports: vec![],
+                                token: member.clone(),
+                                kinds: vec!["method".into(), "property".into()],
+                                container: Some(owner),
+                                static_only: None,
+                                allow_nonpublic: true,
+                                limit: 1000,
+                            },
+                            move |response| {
+                                if let Ok(ProxyResponse::PhpIndexQuery {
+                                    symbols, ..
+                                }) = response
+                                {
+                                    if let Some(md) =
+                                        crate::php_this_hover::index_help(&member, &symbols)
+                                    {
+                                        send_index(md);
+                                    }
+                                }
+                            },
+                        );
+                    }
+                    return;
+                }
             };
             hover_data.content.set(content);
             hover_data.offset.set(display_offset);
