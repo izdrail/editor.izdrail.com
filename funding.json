@@ -1,0 +1,61 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.1.0.json",
+  "version": "v1.1.0",
+  "entity": {
+    "type": "individual",
+    "role": "owner",
+    "name": "Stefan Bogdanescu",
+    "email": "stefan@izdrail.com",
+    "description": "Independent developer building open-source developer tools in Rust and PHP, focused on web developers using Laravel, Symfony and WordPress. Maintainer of Gravity Editor, started October 2026.",
+    "webpageUrl": {
+      "url": "https://github.com/izdrail"
+    }
+  },
+  "projects": [
+    {
+      "guid": "gravity-editor",
+      "name": "Gravity Editor",
+      "description": "A native Rust code editor for web developers, built on Lapce. Adds Laravel, Symfony and WordPress aware navigation and completion, a PHP language server integration, Logos and Lexilla lexers, keymap presets (VSCode, PhpStorm, Notepad++, Sublime), local-first AI chat and autocomplete, and Linux builds. Apache-2.0. Honest status: young project (started Oct 2026), one public Linux release so far, small user base; funding would go to maintenance time, Windows/macOS builds and docs.",
+      "webpageUrl": {
+        "url": "https://github.com/izdrail/editor.izdrail.com"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/izdrail/editor.izdrail.com"
+      },
+      "licenses": [
+        "spdx:Apache-2.0"
+      ],
+      "tags": [
+        "developer-tools",
+        "editor",
+        "rust",
+        "php",
+        "laravel",
+        "ide"
+      ]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "bank",
+        "type": "bank",
+        "description": "Bank details provided privately on award."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "year-one",
+        "status": "active",
+        "name": "Full-time maintenance, year one",
+        "description": "Maintainer time, CI and release infrastructure, Windows and macOS builds, documentation.",
+        "amount": 10000,
+        "currency": "USD",
+        "frequency": "yearly",
+        "channels": [
+          "bank"
+        ]
+      }
+    ]
+  }
+}
