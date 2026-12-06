@@ -249,13 +249,14 @@ impl Manager {
     pub fn property_owner(&self, class: &str, property: &str) -> Option<PropertyOwner> {
         use lapce_index::php::scanner::Kind;
         use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+        let property = property.trim_start_matches('$');
         let state = self.0.snapshot.lock().unwrap();
         let mut props = Vec::new();
         let mut parents: HashMap<String, Vec<&String>> = HashMap::new();
         let mut bindings = Vec::new();
         for s in state.files.values().flat_map(|f| f.symbols.iter()) {
             match s.kind {
-                Kind::Property if s.name == property && !s.is_static => props.push(s),
+                Kind::Property if s.name.trim_start_matches('$') == property && !s.is_static => props.push(s),
                 Kind::Class | Kind::Trait => {
                     parents
                         .entry(s.qualified.to_lowercase())
@@ -306,6 +307,36 @@ impl Manager {
             declared.clone()
         };
         Some(PropertyOwner { declared, resolved })
+    }
+    /// `$this->property->` completion: members of the property's declared
+    /// type. An unresolvable property gives the normal index state and an
+    /// empty list, never the enclosing class's members.
+    #[allow(clippy::too_many_arguments)]
+    pub fn completion_query_receiver(
+        &self,
+        class: &str,
+        property: &str,
+        preferred_namespace: Option<&str>,
+        preferred_imports: &[String],
+        token: &str,
+        kinds: &[String],
+        static_only: Option<bool>,
+        allow_nonpublic: bool,
+        limit: usize,
+    ) -> (String, Vec<lapce_rpc::proxy::PhpIndexSymbol>) {
+        match self.property_owner(class, property) {
+            Some(owner) => self.completion_query_scoped(
+                preferred_namespace,
+                preferred_imports,
+                token,
+                kinds,
+                Some(&owner.declared),
+                static_only,
+                allow_nonpublic,
+                limit,
+            ),
+            None => (self.0.snapshot.lock().unwrap().state.clone(), vec![]),
+        }
     }
     pub fn completion_query_scoped(
         &self,
@@ -986,6 +1017,66 @@ mod tests {
             None, &[], "pay", &["method".into()], Some("App\\P"), None, true, 50,
         );
         assert!(rows.iter().any(|r| r.name == "payNow"), "{rows:?}");
+    }
+    #[test]
+    fn receiver_query_resolves_bare_property_name_to_type_members() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let manager = Manager::start(root.clone(), temp.path().join("cache"));
+        let started = std::time::Instant::now();
+        while !manager.0.snapshot.lock().unwrap().state.starts_with("ready:") {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        use lapce_index::php::scanner::{Kind, Symbol};
+        let sym = |q: &str, name: &str, kind: Kind, container: Option<&str>, related: &[&str]| Symbol {
+            name: name.into(),
+            qualified: q.into(),
+            kind,
+            namespace: "App".into(),
+            container: container.map(str::to_owned),
+            visibility: None,
+            is_static: false,
+            alias: None,
+            target: None,
+            attributes: vec![],
+            related: related.iter().map(|r| r.to_string()).collect(),
+            byte: 0,
+            end: 1,
+            line: 0,
+            column: 0,
+        };
+        manager.0.snapshot.lock().unwrap().files = BTreeMap::from([(
+            root.join("A.php"),
+            FileSymbols {
+                malformed: false,
+                symbols: vec![
+                    sym("App\\C", "C", Kind::Class, None, &[]),
+                    sym("App\\C::$mailer", "$mailer", Kind::Property, Some("App\\C"), &["App\\Mailer"]),
+                    sym("App\\C::foo", "foo", Kind::Method, Some("App\\C"), &[]),
+                    sym("App\\Mailer", "Mailer", Kind::Class, None, &[]),
+                    sym("App\\Mailer::send", "send", Kind::Method, Some("App\\Mailer"), &[]),
+                ],
+            },
+        )]);
+        // Bare name (no `$`) resolves like the symbol's `$mailer`.
+        assert_eq!(
+            manager.property_owner("App\\C", "mailer").map(|o| o.declared),
+            Some("App\\Mailer".to_string())
+        );
+        let (state, symbols) = manager.completion_query_receiver(
+            "App\\C", "mailer", None, &[], "", &["method".into()], None, false, 100,
+        );
+        assert!(state.starts_with("ready:"), "{state}");
+        let names = symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names, ["send"]);
+        // Unknown property: normal state, no members, no fallback to C.
+        let (state, symbols) = manager.completion_query_receiver(
+            "App\\C", "nope", None, &[], "", &["method".into()], None, false, 100,
+        );
+        assert!(state.starts_with("ready:"), "{state}");
+        assert!(symbols.is_empty());
     }
     #[test]
     fn property_owner_follows_ancestors_and_single_bindings() {

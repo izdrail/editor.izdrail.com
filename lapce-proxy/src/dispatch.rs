@@ -478,19 +478,24 @@ impl ProxyHandler for Dispatcher {
                 std::thread::spawn(move || {
                     let (state, symbols) = index
                         .map(|index| {
-                            let container = match receiver_property.as_deref() {
-                                None => container,
-                                Some(property) => {
-                                    match container
-                                        .as_deref()
-                                        .and_then(|class| index.property_owner(class, property))
-                                    {
-                                        Some(owner) => Some(owner.declared),
-                                        // Unknown never falls back to the enclosing class.
-                                        None => return ("unresolved".to_string(), vec![]),
-                                    }
-                                }
-                            };
+                            if let (Some(property), Some(class)) =
+                                (receiver_property.as_deref(), container.as_deref())
+                            {
+                                return index.completion_query_receiver(
+                                    class,
+                                    property,
+                                    preferred_namespace.as_deref(),
+                                    &preferred_imports,
+                                    &token,
+                                    &kinds,
+                                    static_only,
+                                    allow_nonpublic,
+                                    limit,
+                                );
+                            }
+                            if receiver_property.is_some() {
+                                return ("unavailable".to_string(), vec![]);
+                            }
                             index.completion_query_scoped(
                                 preferred_namespace.as_deref(),
                                 &preferred_imports,

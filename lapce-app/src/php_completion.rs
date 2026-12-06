@@ -9,6 +9,9 @@ pub struct Request {
     /// Set for `$this->name->`: `owner` is then the enclosing class and the
     /// proxy resolves the property's declared type.
     pub receiver_property: Option<String>,
+    /// Enclosing class for `receiver_property`; used only as the RPC
+    /// container. `owner` stays None so no local members are merged.
+    pub receiver_class: Option<String>,
     pub allow_nonpublic: bool,
     pub namespace: bool,
     pub variables: Vec<String>,
@@ -80,6 +83,7 @@ pub fn request(
         context,
         owner,
         receiver_property: None,
+        receiver_class: None,
         allow_nonpublic: matches!(receiver, "$this" | "self" | "static" | "parent"),
         namespace: token.contains('\\'),
         variables: vec![],
@@ -201,9 +205,12 @@ pub fn candidates(
                 .iter()
                 .any(|local| local.qualified == s.qualified)
     });
+    // `$this->prop->`: the open document's members of the enclosing class are
+    // not members of the property's type, so no local merge.
     let locals = request
         .unsaved
         .iter()
+        .filter(|_| request.receiver_property.is_none())
         .filter(|local| !symbols_alias_qualified(&symbols, &local.qualified))
         .cloned()
         .collect::<Vec<_>>();
@@ -248,7 +255,7 @@ pub fn candidates(
                 Some(CursorContext::InstanceMember | CursorContext::StaticMember)
             );
             if member {
-                if request.owner.is_none() || s.container.is_none() {
+                if (request.owner.is_none() && request.receiver_property.is_none()) || s.container.is_none() {
                     return None;
                 }
                 if !matches!(s.kind.as_str(), "method" | "property" | "constant") {
@@ -637,6 +644,24 @@ pub fn query_filters(request: &Request) -> (Vec<String>, Option<bool>) {
 #[cfg(test)]
 mod property_receiver_tests {
     use super::*;
+    #[test]
+    fn receiver_property_drops_local_enclosing_members() {
+        let mut request = Request {
+            context: Some(CursorContext::InstanceMember),
+            receiver_class: Some("App\\C".into()),
+            receiver_property: Some("repo".into()),
+            ..Default::default()
+        };
+        request
+            .unsaved
+            .push(super::tests::symbol("foo", "method", Some("App\\C"), false));
+        let server = super::tests::symbol("find", "method", Some("App\\Repo"), false);
+        let labels = candidates(&request, vec![server])
+            .into_iter()
+            .map(|i| i.label)
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["find"]);
+    }
     #[test]
     fn exact_shapes() {
         for (prefix, want) in [

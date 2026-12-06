@@ -4301,7 +4301,8 @@ impl EditorData {
                 && matches!(request.context, Some(lapce_php::CursorContext::InstanceMember))
             {
                 if let Some((property, class)) = property_receiver {
-                    request.owner = Some(class);
+                    request.owner = None;
+                    request.receiver_class = Some(class);
                     request.receiver_property = Some(property);
                     request.allow_nonpublic = false;
                 }
@@ -4703,7 +4704,7 @@ impl EditorData {
             return;
         }
         let (kinds, static_only) = crate::php_completion::query_filters(&request);
-        let container = request.owner.clone();
+        let container = request.owner.clone().or_else(|| request.receiver_class.clone());
         let receiver_property = request.receiver_property.clone();
         let allow_nonpublic = request.allow_nonpublic;
         let scoped = crate::php_completion::class_position(&request);
