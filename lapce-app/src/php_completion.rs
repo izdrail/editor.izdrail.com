@@ -132,6 +132,104 @@ pub fn this_property_receiver(prefix: &str) -> Option<String> {
     }
     Some(name.to_owned())
 }
+/// The class `collect(...)` returns.
+pub const COLLECTION_CLASS: &str = "Illuminate\\Support\\Collection";
+/// True when the receiver being completed is exactly one global `collect(...)`
+/// call, as in `collect($rows)->` or `\collect([1, 2])->fi`. Anything else
+/// (`$x->collect()->`, `foo_collect()->`, `collect($a)->map(...)->`, an
+/// unbalanced call) is false, so deeper chains stay unknown. Parentheses inside
+/// quoted strings are skipped. A project function that shadows `collect` in a
+/// namespace is not detected.
+pub fn collect_call_receiver(prefix: &str) -> bool {
+    let trim = prefix.trim_end();
+    let ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '\\');
+    let before = trim.trim_end_matches(ident).trim_end();
+    let Some(expr) = before
+        .strip_suffix("?->")
+        .or_else(|| before.strip_suffix("->"))
+        .map(str::trim_end)
+    else {
+        return false;
+    };
+    if !expr.ends_with(')') {
+        return false;
+    }
+    let bytes = expr.as_bytes();
+    // Candidate starts: each `collect(` not glued to an identifier, `->`, `::`.
+    let mut from = 0;
+    while let Some(i) = expr[from..].find("collect") {
+        let start = from + i;
+        from = start + 1;
+        let after = &expr[start + 7..];
+        let open = after.len() - after.trim_start().len();
+        if !after.trim_start().starts_with('(') {
+            continue;
+        }
+        let head = expr[..start].trim_end_matches('\\');
+        if head.chars().last().is_some_and(|c| ident(c) || matches!(c, '>' | ':')) {
+            continue;
+        }
+        // Balanced scan from the `(` to its match, which must be the last byte.
+        let mut depth = 0usize;
+        let mut quote = 0u8;
+        let mut j = start + 7 + open;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if quote != 0 {
+                if b == b'\\' {
+                    j += 1;
+                } else if b == quote {
+                    quote = 0;
+                }
+            } else {
+                match b {
+                    b'\'' | b'"' => quote = b,
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            if j + 1 == bytes.len() {
+                                return true;
+                            }
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            j += 1;
+        }
+    }
+    false
+}
+/// Receivers that are not a plain name: `$this->prop->` (resolved by the proxy,
+/// `owner` stays None so no local enclosing-class members merge) and one
+/// `collect(...)->` call (`owner` is the Collection class, so the editor's
+/// local-member merge looks for members of that class only). `receiver` is the
+/// plain receiver already parsed, empty for any call or chain. Runs after
+/// `owner` was set from `receiver`, and only touches a request whose owner is
+/// still None.
+pub fn apply_call_receiver(
+    request: &mut Request,
+    prefix: &str,
+    receiver: &str,
+    this_property: Option<(String, String)>,
+) {
+    if !receiver.is_empty()
+        || request.owner.is_some()
+        || !matches!(request.context, Some(CursorContext::InstanceMember))
+    {
+        return;
+    }
+    if let Some((property, class)) = this_property {
+        request.receiver_class = Some(class);
+        request.receiver_property = Some(property);
+        request.allow_nonpublic = false;
+    } else if collect_call_receiver(prefix) {
+        request.owner = Some(COLLECTION_CLASS.to_owned());
+        request.allow_nonpublic = false;
+    }
+}
 pub fn immediate(prefix: &str) -> bool {
     let t = prefix.trim_end();
     t.ends_with('$')
@@ -644,6 +742,64 @@ pub fn query_filters(request: &Request) -> (Vec<String>, Option<bool>) {
 #[cfg(test)]
 mod property_receiver_tests {
     use super::*;
+    #[test]
+    fn collect_receiver_owns_only_the_collection_class() {
+        let mut request = request("collect($x)->", Some(CursorContext::InstanceMember), Some("App\\C".into()));
+        assert!(request.owner.is_none(), "chain is unknown before the shape runs");
+        apply_call_receiver(&mut request, "collect($x)->", "", this_property_receiver("collect($x)->").zip(Some("App\\C".into())));
+        assert_eq!(request.owner.as_deref(), Some(COLLECTION_CLASS));
+        assert!(request.receiver_property.is_none() && request.receiver_class.is_none());
+        assert!(!request.allow_nonpublic);
+        let server = super::tests::symbol("filter", "method", Some(COLLECTION_CLASS), false);
+        let labels = candidates(&request, vec![server])
+            .into_iter()
+            .map(|i| i.label)
+            .collect::<Vec<_>>();
+        // Only the server's Collection member. The editor merges local members
+        // for `owner` (now Collection), not for the enclosing class.
+        assert_eq!(labels, ["filter"]);
+    }
+    #[test]
+    fn plain_receivers_are_untouched_by_call_shapes() {
+        let mut request = request("$this->", Some(CursorContext::InstanceMember), Some("App\\C".into()));
+        apply_call_receiver(&mut request, "$this->", "$this", None);
+        assert_eq!(request.owner.as_deref(), Some("App\\C"));
+        let mut request = request_for_this_property();
+        apply_call_receiver(&mut request, "$this->repo->", "", Some(("repo".into(), "App\\C".into())));
+        assert!(request.owner.is_none());
+        assert_eq!(request.receiver_class.as_deref(), Some("App\\C"));
+        assert_eq!(request.receiver_property.as_deref(), Some("repo"));
+    }
+    fn request_for_this_property() -> Request {
+        request("$this->repo->", Some(CursorContext::InstanceMember), Some("App\\C".into()))
+    }
+    #[test]
+    fn collect_call_shapes() {
+        for prefix in [
+            "collect($rows)->",
+            "collect($rows)->fi",
+            "\\collect([1, 2])->",
+            "$x = collect(['a)', \"b(\"])?->",
+            "foo(collect($a)->",
+            "collect(array_map(fn($v) => $v, $a))->",
+            "collect ($a)->",
+        ] {
+            assert!(collect_call_receiver(prefix), "{prefix}");
+        }
+        for prefix in [
+            "$x->collect($a)->",
+            "A::collect($a)->",
+            "foo_collect($a)->",
+            "collect($a)->map(fn($v) => $v)->",
+            "collect($a->",
+            "collect($a)",
+            "collect->",
+            "mycollect($a)->",
+            "collect('(')->x->",
+        ] {
+            assert!(!collect_call_receiver(prefix), "{prefix}");
+        }
+    }
     #[test]
     fn receiver_property_drops_local_enclosing_members() {
         let mut request = Request {

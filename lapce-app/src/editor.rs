@@ -4298,16 +4298,12 @@ impl EditorData {
                     _ => None,
                 };
             }
-            if receiver.is_empty()
-                && matches!(request.context, Some(lapce_php::CursorContext::InstanceMember))
-            {
-                if let Some((property, class)) = property_receiver {
-                    request.owner = None;
-                    request.receiver_class = Some(class);
-                    request.receiver_property = Some(property);
-                    request.allow_nonpublic = false;
-                }
-            }
+            crate::php_completion::apply_call_receiver(
+                &mut request,
+                &prefix,
+                receiver,
+                property_receiver,
+            );
             request.variables = scope.variables;
             request.unsaved = doc.syntax.with_untracked(|s| {
                 s.current_php_context()

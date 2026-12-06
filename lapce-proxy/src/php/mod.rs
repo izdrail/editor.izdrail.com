@@ -1096,6 +1096,12 @@ mod tests {
         );
         assert_eq!(concrete.len(), 1);
         assert!(concrete[0].attributes.iter().all(|a| !a.starts_with(VIA_BINDING)));
+        // Collection receiver with no vendor/ indexed: normal ready state, empty list.
+        let (state, symbols) = manager.completion_query_scoped(
+            None, &[], "", &["method".into()], Some("Illuminate\\Support\\Collection"), None, false, 100,
+        );
+        assert!(state.starts_with("ready:"), "{state}");
+        assert!(symbols.is_empty());
         // Unknown property: normal state, no members, no fallback to C.
         let (state, symbols) = manager.completion_query_receiver(
             "App\\C", "nope", false, None, &[], "", &["method".into()], None, false, 100,

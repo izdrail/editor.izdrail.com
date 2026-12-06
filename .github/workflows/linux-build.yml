@@ -289,6 +289,20 @@ jobs:
           echo "### PHP doc members GUI check exit $rc" >> "$GITHUB_STEP_SUMMARY"
           exit $rc
 
+      - name: PHP hover $this->prop->member GUI check (diagnostic, non-blocking)
+        if: success() || failure()
+        continue-on-error: true
+        env:
+          LIBGL_ALWAYS_SOFTWARE: 1
+          WGPU_BACKEND: vulkan
+        run: |
+          set +e
+          python3 scripts/qa/php-hover-this-prop-hosted.py target/release/gravity target/php-hover-acceptance
+          rc=$?
+          cat target/php-hover-acceptance/result.txt >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+          echo "### PHP hover GUI check exit $rc" >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+
       - name: Upload GUI screenshots and logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -322,6 +336,9 @@ jobs:
             target/php-doc-acceptance/*.png
             target/php-doc-acceptance/*.log
             target/php-doc-acceptance/*.txt
+            target/php-hover-acceptance/*.png
+            target/php-hover-acceptance/*.log
+            target/php-hover-acceptance/*.txt
           if-no-files-found: warn
           retention-days: 14
 
