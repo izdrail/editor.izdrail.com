@@ -7146,6 +7146,33 @@ impl EditorData {
         } else {
             None
         };
+        // A plain global call under the cursor (`helper(`) with no other
+        // answer: signature from the index.
+        let function_query: Option<(String, String)> = if fallback.is_none()
+            && index_query.is_none()
+            && crate::php_this_hover::supports_path(&path)
+        {
+            (|| {
+                let name = doc.buffer.with_untracked(|buffer| {
+                    let line = buffer.line_of_offset(offset);
+                    let line_text = buffer.line_content(line).to_string();
+                    if line_text.len() > 8192 {
+                        return None;
+                    }
+                    let col = offset - buffer.offset_of_line(line);
+                    crate::php_this_hover::function_call_at(&line_text, col).map(str::to_owned)
+                })?;
+                let namespace = doc.syntax.with_untracked(|s| {
+                    (s.rev == doc.rev())
+                        .then(|| s.current_php_context())
+                        .flatten()
+                        .map(|context| context.completion_scope(offset).namespace)
+                })?;
+                Some((name, namespace))
+            })()
+        } else {
+            None
+        };
         let index_proxy = self.common.proxy.clone();
         let index_doc = doc.clone();
         let index_rev = doc.rev();
@@ -7213,6 +7240,36 @@ impl EditorData {
                                     if let Some(md) =
                                         crate::php_this_hover::index_help(&member, &symbols)
                                     {
+                                        send_index(md);
+                                    }
+                                }
+                            },
+                        );
+                    } else if let Some((name, namespace)) = function_query {
+                        let short = name.rsplit('\\').next().unwrap_or(&name).to_owned();
+                        index_proxy.request_async(
+                            lapce_rpc::proxy::ProxyRequest::PhpCompletionQuery {
+                                preferred_namespace: None,
+                                preferred_imports: vec![],
+                                token: short,
+                                kinds: vec!["function".into()],
+                                container: None,
+                                receiver_property: None,
+                                resolve_concrete: false,
+                                receiver_function: None,
+                                receiver_namespace: String::new(),
+                                static_only: None,
+                                allow_nonpublic: false,
+                                limit: 1000,
+                            },
+                            move |response| {
+                                if let Ok(ProxyResponse::PhpIndexQuery {
+                                    symbols, ..
+                                }) = response
+                                {
+                                    if let Some(md) = crate::php_this_hover::function_help(
+                                        &name, &namespace, &symbols,
+                                    ) {
                                         send_index(md);
                                     }
                                 }
