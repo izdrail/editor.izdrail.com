@@ -122,7 +122,8 @@ pub enum ProxyRequest {
         container: Option<String>,
         /// `$this->name->` receiver: `container` is the enclosing class and
         /// the proxy resolves the declared type of property `name` there.
-        /// Unresolvable gives no candidates, never `container` itself.
+        /// Unresolvable (or no container) gives the normal state and no
+        /// candidates, never `container` itself.
         #[serde(default)]
         receiver_property: Option<String>,
         static_only: Option<bool>,

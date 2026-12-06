@@ -494,7 +494,9 @@ impl ProxyHandler for Dispatcher {
                                 );
                             }
                             if receiver_property.is_some() {
-                                return ("unavailable".to_string(), vec![]);
+                                return index.completion_query_receiver(
+                                    "", "", None, &[], "", &[], None, false, 0,
+                                );
                             }
                             index.completion_query_scoped(
                                 preferred_namespace.as_deref(),

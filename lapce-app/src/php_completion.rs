@@ -6,8 +6,8 @@ use lsp_types::{CompletionItem, CompletionItemKind as K};
 pub struct Request {
     pub context: Option<CursorContext>,
     pub owner: Option<String>,
-    /// Set for `$this->name->`: `owner` is then the enclosing class and the
-    /// proxy resolves the property's declared type.
+    /// Set for `$this->name->`: `receiver_class` is the enclosing class and
+    /// the proxy resolves the property's declared type. `owner` stays None.
     pub receiver_property: Option<String>,
     /// Enclosing class for `receiver_property`; used only as the RPC
     /// container. `owner` stays None so no local members are merged.
