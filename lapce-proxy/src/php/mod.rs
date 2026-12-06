@@ -228,6 +228,57 @@ impl Manager {
     ) -> (String, Vec<lapce_rpc::proxy::PhpIndexSymbol>) {
         self.completion_query_scoped(None, &[], token, kinds, container, static_only, allow_nonpublic, limit)
     }
+    /// Declared class of `$this-><property>` for `class`: the property is
+    /// looked up on the class and its ancestors (nearest first, bounded), its
+    /// recorded type is the class named by the typed property or promoted
+    /// constructor parameter, and a type with exactly one container binding
+    /// resolves to that binding's concrete class. None when the property is
+    /// unknown, untyped, or two declarations disagree.
+    pub fn property_owner(&self, class: &str, property: &str) -> Option<String> {
+        use lapce_index::php::scanner::Kind;
+        let state = self.0.snapshot.lock().unwrap();
+        let symbols = || state.files.values().flat_map(|f| f.symbols.iter());
+        let mut frontier = std::collections::VecDeque::from([(class.to_owned(), 0usize)]);
+        let mut seen = std::collections::HashSet::new();
+        let mut declared: Option<String> = None;
+        while let Some((owner, depth)) = frontier.pop_front() {
+            if depth > 32 || !seen.insert(owner.to_lowercase()) {
+                continue;
+            }
+            let types: std::collections::BTreeSet<&String> = symbols()
+                .filter(|s| {
+                    s.kind == Kind::Property
+                        && s.name == property
+                        && s.container.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&owner))
+                })
+                .filter_map(|s| s.related.first())
+                .collect();
+            match types.len() {
+                0 => {}
+                1 => {
+                    declared = types.into_iter().next().cloned();
+                    break;
+                }
+                _ => return None,
+            }
+            for s in symbols().filter(|s| {
+                matches!(s.kind, Kind::Class | Kind::Trait) && s.qualified.eq_ignore_ascii_case(&owner)
+            }) {
+                frontier.extend(s.related.iter().map(|r| (r.clone(), depth + 1)));
+            }
+        }
+        let declared = declared?;
+        let suffix = format!("::binding:{}", declared.to_lowercase());
+        let targets: std::collections::BTreeSet<&String> = symbols()
+            .filter(|s| s.kind == Kind::Binding && s.qualified.to_lowercase().ends_with(&suffix))
+            .filter_map(|s| s.target.as_ref())
+            .collect();
+        Some(if targets.len() == 1 {
+            targets.into_iter().next().cloned().unwrap_or(declared)
+        } else {
+            declared
+        })
+    }
     pub fn completion_query_scoped(
         &self,
         preferred_namespace: Option<&str>,
@@ -907,6 +958,81 @@ mod tests {
             None, &[], "pay", &["method".into()], Some("App\\P"), None, true, 50,
         );
         assert!(rows.iter().any(|r| r.name == "payNow"), "{rows:?}");
+    }
+    #[test]
+    fn property_owner_follows_ancestors_and_single_bindings() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let manager = Manager::start(root.clone(), temp.path().join("cache"));
+        let started = std::time::Instant::now();
+        while !manager.0.snapshot.lock().unwrap().state.starts_with("ready:") {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        use lapce_index::php::scanner::{Kind, Symbol};
+        let sym = |q: &str, kind: Kind, container: Option<&str>, related: &[&str], target: Option<&str>| Symbol {
+            name: q.rsplit("::").next().unwrap().rsplit('\\').next().unwrap().into(),
+            qualified: q.into(),
+            kind,
+            namespace: "App".into(),
+            container: container.map(str::to_owned),
+            visibility: None,
+            is_static: false,
+            alias: None,
+            target: target.map(str::to_owned),
+            attributes: vec![],
+            related: related.iter().map(|r| r.to_string()).collect(),
+            byte: 0,
+            end: 1,
+            line: 0,
+            column: 0,
+        };
+        manager.0.snapshot.lock().unwrap().files = BTreeMap::from([
+            (
+                root.join("C.php"),
+                FileSymbols {
+                    malformed: false,
+                    symbols: vec![
+                        sym("App\\C", Kind::Class, None, &["App\\B"], None),
+                        sym("App\\C::$pay", Kind::Property, Some("App\\C"), &["App\\Contracts\\Pay"], None),
+                        sym("App\\C::$repo", Kind::Property, Some("App\\C"), &["App\\Repo"], None),
+                        sym("App\\C::$loose", Kind::Property, Some("App\\C"), &[], None),
+                    ],
+                },
+            ),
+            (
+                root.join("B.php"),
+                FileSymbols {
+                    malformed: false,
+                    symbols: vec![
+                        sym("App\\B", Kind::Class, None, &[], None),
+                        sym("App\\B::$mail", Kind::Property, Some("App\\B"), &["App\\Mailer"], None),
+                    ],
+                },
+            ),
+            (
+                root.join("P.php"),
+                FileSymbols {
+                    malformed: false,
+                    symbols: vec![
+                        sym("App\\P::binding:App\\Contracts\\Pay", Kind::Binding, Some("App\\P"), &[], Some("App\\Stripe")),
+                        sym("App\\P::binding:App\\Repo", Kind::Binding, Some("App\\P"), &[], Some("App\\SqlRepo")),
+                        sym("App\\Q::binding:App\\Repo", Kind::Binding, Some("App\\Q"), &[], Some("App\\MemRepo")),
+                    ],
+                },
+            ),
+        ]);
+        // One binding: the concrete class.
+        assert_eq!(manager.property_owner("App\\C", "$pay").as_deref(), Some("App\\Stripe"));
+        // Two different bindings: stay on the declared type.
+        assert_eq!(manager.property_owner("App\\C", "$repo").as_deref(), Some("App\\Repo"));
+        // Inherited from the parent class, no binding.
+        assert_eq!(manager.property_owner("App\\C", "$mail").as_deref(), Some("App\\Mailer"));
+        // Untyped and unknown properties.
+        assert_eq!(manager.property_owner("App\\C", "$loose"), None);
+        assert_eq!(manager.property_owner("App\\C", "$nope"), None);
+        assert_eq!(manager.property_owner("App\\Nope", "$pay"), None);
     }
     #[test]
     fn scoped_query_prefers_workspace_namespace_before_result_cap() {
