@@ -36,7 +36,7 @@ fn blocked(path: &Path) -> bool {
 
 // Same predicate as the proposed vendor trim: imports, attributes, private members.
 fn trimmed_away(s: &scanner::Symbol) -> bool {
-    matches!(s.kind, Kind::Import | Kind::Attribute)
+    matches!(s.kind, Kind::Import | Kind::Attribute | Kind::Binding)
         || (matches!(s.kind, Kind::Method | Kind::Property | Kind::Constant)
             && s.visibility.as_deref() == Some("private"))
 }

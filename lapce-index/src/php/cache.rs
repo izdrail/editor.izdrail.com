@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const MAX_BYTES: u64 = crate::walker::MAX_FILE_BYTES;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedFile {
@@ -151,8 +151,10 @@ fn is_vendor(vendor: &Path, path: &Path) -> bool {
 /// only when completing inside the same class. Project files are never trimmed.
 fn trim_vendor(symbols: &mut FileSymbols) {
     symbols.symbols.retain(|s| {
-        !matches!(s.kind, scanner::Kind::Import | scanner::Kind::Attribute)
-            && !(matches!(
+        !matches!(
+            s.kind,
+            scanner::Kind::Import | scanner::Kind::Attribute | scanner::Kind::Binding
+        ) && !(matches!(
                 s.kind,
                 scanner::Kind::Method | scanner::Kind::Property | scanner::Kind::Constant
             ) && s.visibility.as_deref() == Some("private"))
@@ -325,7 +327,8 @@ impl Engine {
                 f.symbols
                     .iter()
                     .filter(|s| {
-                        s.name.to_lowercase().starts_with(&prefix)
+                        s.kind != scanner::Kind::Binding
+                            && s.name.to_lowercase().starts_with(&prefix)
                             || s.qualified.to_lowercase().starts_with(&prefix)
                     })
                     .map(move |s| (p.clone(), s.clone()))
@@ -417,7 +420,9 @@ impl Engine {
                         for symbol in &symbols.symbols {
                             if matches!(
                                 symbol.kind,
-                                scanner::Kind::Import | scanner::Kind::Attribute
+                                scanner::Kind::Import
+                                    | scanner::Kind::Attribute
+                                    | scanner::Kind::Binding
                             ) {
                                 continue;
                             }
@@ -611,7 +616,9 @@ mod tests {
             .filter(|symbol| {
                 !matches!(
                     symbol.kind,
-                    scanner::Kind::Import | scanner::Kind::Attribute
+                    scanner::Kind::Import
+                        | scanner::Kind::Attribute
+                        | scanner::Kind::Binding
                 )
             })
             .map(|symbol| {

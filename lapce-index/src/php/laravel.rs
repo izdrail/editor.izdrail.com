@@ -14,7 +14,7 @@ fn doc<'a>(n: Node<'a>, s: &'a str) -> Option<(Node<'a>, &'a str)> {
     (p.kind() == "comment" && source(p, s).starts_with("/**"))
         .then(|| (p, source(p, s)))
 }
-fn resolve(name: &str, ns: &str, symbols: &[Symbol]) -> String {
+pub(super) fn resolve(name: &str, ns: &str, symbols: &[Symbol]) -> String {
     if name.starts_with('\\') {
         return name.trim_start_matches('\\').into();
     }
@@ -395,6 +395,245 @@ pub fn enrich(root: Node, s: &str, out: &mut FileSymbols, cancel: &AtomicBool) {
     }
     out.symbols.extend(aliases);
 }
+// ---------------------------------------------------------------- bindings
+
+const APP_FACADE: &str = "Illuminate\\Support\\Facades\\App";
+/// Longest list of bindings recorded for one file.
+const MAX_BINDINGS: usize = 4096;
+fn binding_kind(method: &str) -> Option<&'static str> {
+    match method {
+        "bind" | "bindIf" => Some("bind"),
+        "singleton" | "singletonIf" => Some("singleton"),
+        "scoped" | "scopedIf" => Some("scoped"),
+        _ => None,
+    }
+}
+fn is_provider(class: &Symbol, decl: Node, s: &str) -> bool {
+    // A direct role, or an `extends` parent named *ServiceProvider. Traits
+    // and interfaces (`use HandlesServiceProvider;`) never make a provider.
+    class.attributes.iter().any(|a| a == "laravel:service-provider")
+        || {
+            let mut c = decl.walk();
+            decl.named_children(&mut c)
+                .find(|n| n.kind() == "base_clause")
+                .and_then(|n| n.named_child(0))
+                .is_some_and(|p| {
+                    source(p, s)
+                        .rsplit('\\')
+                        .next()
+                        .is_some_and(|n| n.ends_with("ServiceProvider"))
+                })
+        }
+}
+/// `Foo::class` as a resolved class name. `self`, `static`, `parent` and
+/// dynamic scopes are not static evidence and give None.
+fn class_constant(
+    n: Node,
+    s: &str,
+    ns: &str,
+    symbols: &[Symbol],
+) -> Option<String> {
+    if n.kind() != "class_constant_access_expression" || n.named_child_count() != 2 {
+        return None;
+    }
+    let scope = n.named_child(0)?;
+    let last = n.named_child(1)?;
+    if !source(last, s).eq_ignore_ascii_case("class")
+        || !matches!(scope.kind(), "name" | "qualified_name")
+    {
+        return None;
+    }
+    let text = source(scope, s);
+    if matches!(text.to_ascii_lowercase().as_str(), "self" | "static" | "parent") {
+        return None;
+    }
+    Some(resolve(text, ns, symbols))
+}
+/// The class a binding closure returns: an arrow function whose body is
+/// directly `new Foo`, or a closure whose last statement is `return new Foo`.
+/// Anything else (`return $app->make(X::class)`, `$x = new A; return $x;`,
+/// `new $x`, `new static`) is not static evidence and gives None.
+fn created_class(
+    closure: Node,
+    s: &str,
+    ns: &str,
+    symbols: &[Symbol],
+) -> Option<String> {
+    let created = match closure.kind() {
+        "arrow_function" => closure.child_by_field_name("body")?,
+        "anonymous_function" => {
+            let body = closure.child_by_field_name("body")?;
+            let mut c = body.walk();
+            let last = body
+                .named_children(&mut c)
+                .filter(|n| n.kind() != "comment")
+                .last()?;
+            if last.kind() != "return_statement" {
+                return None;
+            }
+            last.named_child(0)?
+        }
+        _ => return None,
+    };
+    if created.kind() != "object_creation_expression" {
+        return None;
+    }
+    let mut c = created.walk();
+    let name = created
+        .named_children(&mut c)
+        .find(|c| matches!(c.kind(), "name" | "qualified_name"))?;
+    let text = source(name, s);
+    if matches!(text.to_ascii_lowercase().as_str(), "self" | "static" | "parent") {
+        return None;
+    }
+    Some(resolve(text, ns, symbols))
+}
+/// The positional argument expressions of a call; None when any argument is
+/// named, spread or otherwise not a plain expression.
+fn call_args<'a>(call: Node<'a>) -> Option<Vec<Node<'a>>> {
+    let args = call.child_by_field_name("arguments")?;
+    let mut c = args.walk();
+    let mut out = Vec::new();
+    for arg in args.named_children(&mut c) {
+        if arg.kind() != "argument" || arg.child_by_field_name("name").is_some() {
+            return None;
+        }
+        out.push(arg.named_child(arg.named_child_count().checked_sub(1)?)?);
+    }
+    Some(out)
+}
+/// Index static container bindings made in a service provider's `register`
+/// or `boot`: `$this->app->bind|singleton|scoped(A::class, B::class)`,
+/// `$this->app->bind(A::class)` (concrete is the abstract), a closure that
+/// returns `new B`, and the same calls through the `App` facade. Each becomes
+/// a `Kind::Binding` symbol: name = short abstract name, qualified
+/// `Provider::binding:Abstract`, container = the provider, target = the
+/// concrete class, attribute `laravel:binding:<kind>`, range = the call.
+/// Dynamic abstracts, string ids, `instance()` and unresolvable closures are
+/// left out. Never used for completion or search. Consumers must key a binding
+/// by (path, byte), not by `qualified`: the same abstract bound twice in one
+/// provider repeats the qualified name.
+pub fn enrich_bindings(root: Node, s: &str, out: &mut FileSymbols, cancel: &AtomicBool) {
+    let mut pending = vec![root];
+    let mut visited = 0;
+    let mut found: Vec<Symbol> = Vec::new();
+    while let Some(n) = pending.pop() {
+        visited += 1;
+        if visited > 50_000 || cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if n.kind() != "class_declaration" {
+            let mut c = n.walk();
+            pending.extend(n.named_children(&mut c));
+            continue;
+        }
+        let Some(name_node) = n.child_by_field_name("name") else {
+            continue;
+        };
+        let Some(class) = out
+            .symbols
+            .iter()
+            .find(|sym| {
+                sym.kind == Kind::Class
+                    && sym.byte == name_node.start_byte()
+                    && sym.name == source(name_node, s)
+            })
+            .cloned()
+        else {
+            continue;
+        };
+        if !is_provider(&class, n, s) {
+            continue;
+        }
+        let Some(body) = n.child_by_field_name("body") else {
+            continue;
+        };
+        let mut c = body.walk();
+        let methods: Vec<_> = body
+            .named_children(&mut c)
+            .filter(|m| {
+                m.kind() == "method_declaration"
+                    && class_name(*m, s).is_some_and(|n| matches!(n, "register" | "boot"))
+            })
+            .collect();
+        for method in methods {
+            let mut stack = vec![method];
+            let mut seen = 0;
+            while let Some(node) = stack.pop() {
+                seen += 1;
+                if seen > 20_000 || found.len() >= MAX_BINDINGS {
+                    break;
+                }
+                let is_member = node.kind() == "member_call_expression"
+                    && node
+                        .child_by_field_name("object")
+                        .is_some_and(|o| source(o, s) == "$this->app");
+                let is_facade = node.kind() == "scoped_call_expression"
+                    && node.child_by_field_name("scope").is_some_and(|sc| {
+                        resolve(source(sc, s), &class.namespace, &out.symbols)
+                            == APP_FACADE
+                    });
+                if is_member || is_facade {
+                    let kind = node
+                        .child_by_field_name("name")
+                        .and_then(|m| binding_kind(source(m, s)));
+                    if let (Some(kind), Some(args)) = (kind, call_args(node)) {
+                        let abstract_ = args.first().and_then(|a| {
+                            class_constant(*a, s, &class.namespace, &out.symbols)
+                        });
+                        let concrete = match (&abstract_, args.get(1)) {
+                            (Some(a), None) => Some(a.clone()),
+                            (Some(_), Some(c))
+                                if matches!(
+                                    c.kind(),
+                                    "anonymous_function" | "arrow_function"
+                                ) =>
+                            {
+                                created_class(*c, s, &class.namespace, &out.symbols)
+                            }
+                            (Some(_), Some(c)) => {
+                                class_constant(*c, s, &class.namespace, &out.symbols)
+                            }
+                            _ => None,
+                        };
+                        if let (Some(abstract_), Some(concrete)) = (abstract_, concrete) {
+                            let start = node.start_position();
+                            found.push(Symbol {
+                                name: abstract_
+                                    .rsplit('\\')
+                                    .next()
+                                    .unwrap_or(&abstract_)
+                                    .to_owned(),
+                                qualified: format!(
+                                    "{}::binding:{abstract_}",
+                                    class.qualified
+                                ),
+                                kind: Kind::Binding,
+                                namespace: class.namespace.clone(),
+                                container: Some(class.qualified.clone()),
+                                visibility: None,
+                                is_static: false,
+                                alias: None,
+                                target: Some(concrete),
+                                attributes: vec![format!("laravel:binding:{kind}")],
+                                related: vec![],
+                                byte: node.start_byte(),
+                                end: node.end_byte(),
+                                line: start.row,
+                                column: start.column,
+                            });
+                        }
+                    }
+                }
+                let mut c = node.walk();
+                let kids: Vec<_> = node.named_children(&mut c).collect();
+                stack.extend(kids.into_iter().rev());
+            }
+        }
+    }
+    found.sort_by_key(|b| b.byte);
+    out.symbols.extend(found);
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,5 +943,86 @@ mod tests {
             class("P\\B", &[], &[]),
         ]]);
         assert_eq!(resolve_inherited_roles(&mut m), 0);
+    }
+
+    fn bindings(text: &str) -> Vec<Symbol> {
+        super::super::scanner::scan_laravel(text, &AtomicBool::new(false), true)
+            .unwrap()
+            .symbols
+            .into_iter()
+            .filter(|s| s.kind == Kind::Binding)
+            .collect()
+    }
+    const PROVIDER: &str = "<?php namespace App\\Providers; use Illuminate\\Support\\ServiceProvider; use Illuminate\\Support\\Facades\\App; use App\\Contracts\\Pay; use App\\Stripe;\nclass P extends ServiceProvider {\n";
+    #[test]
+    fn bindings_cover_the_static_forms() {
+        let text = format!(
+            "{PROVIDER}public function register() {{ $this->app->bind(Pay::class, Stripe::class); $this->app->singleton(\\App\\Contracts\\Log::class, fn() => new \\App\\FileLog); App::scoped(Pay::class, function ($app) {{ return new Stripe($app); }}); $this->app->bind(Stripe::class); }} public function boot() {{ $this->app->bindIf(Pay::class, Stripe::class); }} }}"
+        );
+        let b = bindings(&text);
+        let row = |i: usize| {
+            (
+                b[i].qualified.clone(),
+                b[i].target.clone().unwrap(),
+                b[i].attributes[0].clone(),
+                b[i].container.clone().unwrap(),
+            )
+        };
+        assert_eq!(b.len(), 5, "{b:?}");
+        assert_eq!(
+            row(0),
+            (
+                "App\\Providers\\P::binding:App\\Contracts\\Pay".into(),
+                "App\\Stripe".into(),
+                "laravel:binding:bind".into(),
+                "App\\Providers\\P".into()
+            )
+        );
+        assert_eq!(row(1).1, "App\\FileLog");
+        assert_eq!(row(1).2, "laravel:binding:singleton");
+        assert_eq!(row(2).1, "App\\Stripe");
+        assert_eq!(row(2).2, "laravel:binding:scoped");
+        // One argument: the concrete is the abstract.
+        assert_eq!(row(3).1, "App\\Stripe");
+        assert_eq!(b[0].name, "Pay");
+        assert!(b.iter().all(|s| s.end > s.byte));
+    }
+    #[test]
+    fn bindings_skip_dynamic_and_unsupported_forms() {
+        let text = format!(
+            "{PROVIDER}public function register() {{ $this->app->bind($abstract, Stripe::class); $this->app->bind('pay', Stripe::class); $this->app->bind(Pay::class, $make); $this->app->bind(Pay::class, fn() => new $cls); $this->app->bind(Pay::class, fn() => new static); $this->app->instance(Pay::class, $x); $this->app->bind(abstract: Pay::class, concrete: Stripe::class); $this->other->bind(Pay::class, Stripe::class); $this->app->bind(static::class, Stripe::class); }} public function other() {{ $this->app->bind(Pay::class, Stripe::class); }} }}"
+        );
+        assert!(bindings(&text).is_empty(), "{:?}", bindings(&text));
+    }
+    #[test]
+    fn bindings_only_in_service_providers_and_laravel_projects() {
+        let plain = "<?php namespace A; class P { public function register() { $this->app->bind(X::class, Y::class); } }";
+        assert!(bindings(plain).is_empty());
+        let text = format!("{PROVIDER}public function register() {{ $this->app->bind(Pay::class, Stripe::class); }} }}");
+        let off = super::super::scanner::scan_laravel(
+            &text,
+            &AtomicBool::new(false),
+            false,
+        )
+        .unwrap();
+        assert!(!off.symbols.iter().any(|s| s.kind == Kind::Binding));
+        // A project provider base counts by name: AppServiceProvider.
+        let child = "<?php namespace A; class P extends AppServiceProvider { public function register() { $this->app->bind(X::class, Y::class); } }";
+        assert_eq!(bindings(child).len(), 1);
+    }
+
+    #[test]
+    fn binding_closures_must_return_new_directly() {
+        let text = format!(
+            "{PROVIDER}public function register() {{ $this->app->bind(Pay::class, function ($app) {{ $http = new Client(); return new Stripe($http); }}); $this->app->bind(Pay::class, function ($app) {{ return $app->make(Stripe::class); }}); $this->app->bind(Pay::class, function ($app) {{ $x = new Stripe; return $x; }}); $this->app->bind(Pay::class, fn($app) => $app->make(Stripe::class)); $this->app->bind(Pay::class, fn() => new Stripe); }} }}"
+        );
+        let b = bindings(&text);
+        assert_eq!(b.len(), 2, "{b:?}");
+        assert!(b.iter().all(|s| s.target.as_deref() == Some("App\\Stripe")));
+    }
+    #[test]
+    fn a_used_trait_named_like_a_provider_is_not_a_provider() {
+        let text = "<?php namespace A; use X\\HandlesServiceProvider; class P { use HandlesServiceProvider; public function register() { $this->app->bind(X::class, Y::class); } }";
+        assert!(bindings(text).is_empty());
     }
 }

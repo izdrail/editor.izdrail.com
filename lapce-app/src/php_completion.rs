@@ -877,3 +877,45 @@ mod phpdoc_member_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+    fn binding() -> PhpIndexSymbol {
+        PhpIndexSymbol {
+            path: "P.php".into(),
+            name: "Pay".into(),
+            qualified: "App\\P::binding:App\\Pay".into(),
+            kind: "binding".into(),
+            namespace: "App".into(),
+            container: Some("App\\P".into()),
+            visibility: None,
+            is_static: false,
+            alias: None,
+            target: Some("App\\Stripe".into()),
+            attributes: vec!["laravel:binding:bind".into()],
+            byte: 0,
+            end: 1,
+            line: 0,
+            column: 0,
+        }
+    }
+    #[test]
+    fn a_binding_never_appears_in_any_completion_context() {
+        for context in [
+            Some(CursorContext::InstanceMember),
+            Some(CursorContext::StaticMember),
+            Some(CursorContext::New),
+            Some(CursorContext::Type),
+            None,
+        ] {
+            let mut req = request("Pa", context.clone(), Some("App\\P".into()));
+            req.owner = Some("App\\P".into());
+            assert!(
+                candidates(&req, vec![binding()]).is_empty(),
+                "{context:?}"
+            );
+            assert!(!query_filters(&req).0.iter().any(|k| k == "binding"));
+        }
+    }
+}

@@ -309,7 +309,10 @@ impl Manager {
                 file.symbols
                     .iter()
                     .filter(|s| {
-                        accept(s)
+                        // Container bindings are index data for navigation and
+                        // DI, never a completion or symbol-search result.
+                        s.kind != lapce_index::php::scanner::Kind::Binding
+                            && accept(s)
                             && (subsequence(&s.name, &prefix)
                                 || subsequence(&s.qualified, &prefix))
                     })
@@ -836,6 +839,72 @@ mod tests {
         let one = Manager::start(root.clone(), cache.clone());
         let two = Manager::start(root, cache);
         assert!(Arc::ptr_eq(&one.0, &two.0));
+    }
+    #[test]
+    fn container_bindings_never_reach_completion_or_search() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let manager = Manager::start(root.clone(), temp.path().join("cache"));
+        let started = std::time::Instant::now();
+        while !manager.0.snapshot.lock().unwrap().state.starts_with("ready:") {
+            assert!(started.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        use lapce_index::php::scanner::{Kind, Symbol};
+        let symbol = |name: &str, kind: Kind, container: Option<&str>| Symbol {
+            name: name.into(),
+            qualified: format!("App\\P::{name}"),
+            kind,
+            namespace: "App".into(),
+            container: container.map(str::to_owned),
+            visibility: None,
+            is_static: false,
+            alias: None,
+            target: Some("App\\Stripe".into()),
+            attributes: vec!["laravel:binding:bind".into()],
+            related: vec![],
+            byte: 0,
+            end: 1,
+            line: 0,
+            column: 0,
+        };
+        manager.0.snapshot.lock().unwrap().files = BTreeMap::from([(
+            root.join("P.php"),
+            FileSymbols {
+                malformed: false,
+                symbols: vec![
+                    symbol("Pay", Kind::Binding, Some("App\\P")),
+                    symbol("Pay", Kind::Binding, None),
+                    symbol("payNow", Kind::Method, Some("App\\P")),
+                ],
+            },
+        )]);
+        let has_binding = |rows: &[lapce_rpc::proxy::PhpIndexSymbol]| {
+            rows.iter().any(|r| r.kind == "binding")
+        };
+        // Plain prefix and workspace-symbol style query.
+        assert!(!has_binding(&manager.query("Pay", 50).1));
+        // Every completion shape: no kind filter, an explicit "binding"
+        // filter, member and static contexts, global.
+        for kinds in [vec![], vec!["binding".to_string()], vec!["method".to_string()]] {
+            for (container, static_only) in [
+                (None, None),
+                (Some("App\\P"), None),
+                (Some("App\\P"), Some(false)),
+                (Some("App\\P"), Some(true)),
+            ] {
+                let (_, rows) = manager.completion_query_scoped(
+                    None, &[], "", &kinds, container, static_only, true, 50,
+                );
+                assert!(!has_binding(&rows), "{kinds:?} {container:?} {rows:?}");
+            }
+        }
+        // The real method on the same provider is still returned.
+        let (_, rows) = manager.completion_query_scoped(
+            None, &[], "pay", &["method".into()], Some("App\\P"), None, true, 50,
+        );
+        assert!(rows.iter().any(|r| r.name == "payNow"), "{rows:?}");
     }
     #[test]
     fn scoped_query_prefers_workspace_namespace_before_result_cap() {
