@@ -28,6 +28,15 @@ struct Owner {
     epoch: Arc<AtomicU64>,
     snapshot: Arc<Mutex<Snapshot>>,
 }
+/// Result of [`Manager::property_owner`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PropertyOwner {
+    /// The declared class (completion).
+    pub declared: String,
+    /// The concrete class from a single container binding, else `declared`
+    /// (go-to, hover).
+    pub resolved: String,
+}
 impl Drop for Owner {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
@@ -228,56 +237,75 @@ impl Manager {
     ) -> (String, Vec<lapce_rpc::proxy::PhpIndexSymbol>) {
         self.completion_query_scoped(None, &[], token, kinds, container, static_only, allow_nonpublic, limit)
     }
-    /// Declared class of `$this-><property>` for `class`: the property is
-    /// looked up on the class and its ancestors (nearest first, bounded), its
-    /// recorded type is the class named by the typed property or promoted
-    /// constructor parameter, and a type with exactly one container binding
-    /// resolves to that binding's concrete class. None when the property is
-    /// unknown, untyped, or two declarations disagree.
-    pub fn property_owner(&self, class: &str, property: &str) -> Option<String> {
+    /// Class of `$this-><property>` for `class`: the property is looked up on
+    /// the class and its ancestors (nearest first, depth 32), skipping static
+    /// and, on ancestors, private declarations. `declared` is the recorded
+    /// class of the typed property or promoted constructor parameter (use it
+    /// for completion); `resolved` is the concrete class when that type has
+    /// exactly one container binding, else the same as `declared` (use it for
+    /// go-to and hover). Typed properties declared in traits are not recorded,
+    /// so they give None. None also for unknown, untyped or conflicting
+    /// declarations. One pass over the snapshot, no per-ancestor rescans.
+    pub fn property_owner(&self, class: &str, property: &str) -> Option<PropertyOwner> {
         use lapce_index::php::scanner::Kind;
+        use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
         let state = self.0.snapshot.lock().unwrap();
-        let symbols = || state.files.values().flat_map(|f| f.symbols.iter());
-        let mut frontier = std::collections::VecDeque::from([(class.to_owned(), 0usize)]);
-        let mut seen = std::collections::HashSet::new();
-        let mut declared: Option<String> = None;
+        let mut props = Vec::new();
+        let mut parents: HashMap<String, Vec<&String>> = HashMap::new();
+        let mut bindings = Vec::new();
+        for s in state.files.values().flat_map(|f| f.symbols.iter()) {
+            match s.kind {
+                Kind::Property if s.name == property && !s.is_static => props.push(s),
+                Kind::Class | Kind::Trait => {
+                    parents
+                        .entry(s.qualified.to_lowercase())
+                        .or_default()
+                        .extend(s.related.iter());
+                }
+                Kind::Binding => bindings.push(s),
+                _ => {}
+            }
+        }
+        let mut frontier = VecDeque::from([(class.to_owned(), 0usize)]);
+        let mut seen = HashSet::new();
+        let mut declared: Option<&String> = None;
         while let Some((owner, depth)) = frontier.pop_front() {
             if depth > 32 || !seen.insert(owner.to_lowercase()) {
                 continue;
             }
-            let types: std::collections::BTreeSet<&String> = symbols()
+            let types: BTreeSet<&String> = props
+                .iter()
                 .filter(|s| {
-                    s.kind == Kind::Property
-                        && s.name == property
-                        && s.container.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&owner))
+                    s.container.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&owner))
+                        && (depth == 0 || s.visibility.as_deref() != Some("private"))
                 })
                 .filter_map(|s| s.related.first())
                 .collect();
             match types.len() {
                 0 => {}
                 1 => {
-                    declared = types.into_iter().next().cloned();
+                    declared = types.into_iter().next();
                     break;
                 }
                 _ => return None,
             }
-            for s in symbols().filter(|s| {
-                matches!(s.kind, Kind::Class | Kind::Trait) && s.qualified.eq_ignore_ascii_case(&owner)
-            }) {
-                frontier.extend(s.related.iter().map(|r| (r.clone(), depth + 1)));
+            if let Some(next) = parents.get(&owner.to_lowercase()) {
+                frontier.extend(next.iter().map(|r| ((*r).clone(), depth + 1)));
             }
         }
-        let declared = declared?;
+        let declared = declared?.clone();
         let suffix = format!("::binding:{}", declared.to_lowercase());
-        let targets: std::collections::BTreeSet<&String> = symbols()
-            .filter(|s| s.kind == Kind::Binding && s.qualified.to_lowercase().ends_with(&suffix))
+        let targets: BTreeSet<&String> = bindings
+            .iter()
+            .filter(|s| s.qualified.to_lowercase().ends_with(&suffix))
             .filter_map(|s| s.target.as_ref())
             .collect();
-        Some(if targets.len() == 1 {
-            targets.into_iter().next().cloned().unwrap_or(declared)
+        let resolved = if targets.len() == 1 {
+            targets.into_iter().next().cloned().unwrap_or_else(|| declared.clone())
         } else {
-            declared
-        })
+            declared.clone()
+        };
+        Some(PropertyOwner { declared, resolved })
     }
     pub fn completion_query_scoped(
         &self,
@@ -1008,6 +1036,16 @@ mod tests {
                     symbols: vec![
                         sym("App\\B", Kind::Class, None, &[], None),
                         sym("App\\B::$mail", Kind::Property, Some("App\\B"), &["App\\Mailer"], None),
+                        {
+                            let mut s = sym("App\\B::$secret", Kind::Property, Some("App\\B"), &["App\\Hidden"], None);
+                            s.visibility = Some("private".into());
+                            s
+                        },
+                        {
+                            let mut s = sym("App\\B::$shared", Kind::Property, Some("App\\B"), &["App\\Shared"], None);
+                            s.is_static = true;
+                            s
+                        },
                     ],
                 },
             ),
@@ -1024,15 +1062,23 @@ mod tests {
             ),
         ]);
         // One binding: the concrete class.
-        assert_eq!(manager.property_owner("App\\C", "$pay").as_deref(), Some("App\\Stripe"));
+        let owner = |c: &str, p: &str| manager.property_owner(c, p);
+        let both = |d: &str, r: &str| Some(PropertyOwner { declared: d.into(), resolved: r.into() });
+        assert_eq!(owner("App\\C", "$pay"), both("App\\Contracts\\Pay", "App\\Stripe"));
         // Two different bindings: stay on the declared type.
-        assert_eq!(manager.property_owner("App\\C", "$repo").as_deref(), Some("App\\Repo"));
+        assert_eq!(owner("App\\C", "$repo"), both("App\\Repo", "App\\Repo"));
         // Inherited from the parent class, no binding.
-        assert_eq!(manager.property_owner("App\\C", "$mail").as_deref(), Some("App\\Mailer"));
+        assert_eq!(owner("App\\C", "$mail"), both("App\\Mailer", "App\\Mailer"));
+        // A private property of an ancestor is not visible to the child; the
+        // same property read on the declaring class itself is.
+        assert_eq!(owner("App\\C", "$secret"), None);
+        assert_eq!(owner("App\\B", "$secret"), both("App\\Hidden", "App\\Hidden"));
+        // Static properties are skipped.
+        assert_eq!(owner("App\\C", "$shared"), None);
         // Untyped and unknown properties.
-        assert_eq!(manager.property_owner("App\\C", "$loose"), None);
-        assert_eq!(manager.property_owner("App\\C", "$nope"), None);
-        assert_eq!(manager.property_owner("App\\Nope", "$pay"), None);
+        assert_eq!(owner("App\\C", "$loose"), None);
+        assert_eq!(owner("App\\C", "$nope"), None);
+        assert_eq!(owner("App\\Nope", "$pay"), None);
     }
     #[test]
     fn scoped_query_prefers_workspace_namespace_before_result_cap() {
