@@ -291,7 +291,9 @@ mod tests {
 
     #[test]
     fn property_member_exact_shapes() {
-        let at = |line: &str, needle: &str| super::property_member_at(line, line.find(needle).unwrap() + 1);
+        fn at<'a>(line: &'a str, needle: &str) -> Option<(&'a str, &'a str)> {
+            super::property_member_at(line, line.find(needle).unwrap() + 1)
+        }
         assert_eq!(at("        $this->repo->find($id);", "find"), Some(("repo", "find")));
         assert_eq!(at("$this?->repo?->find()", "find"), Some(("repo", "find")));
         assert_eq!(at("x($this->r2->count)", "count"), Some(("r2", "count")));
