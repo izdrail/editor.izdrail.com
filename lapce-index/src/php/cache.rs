@@ -258,6 +258,17 @@ fn collect(
     }
     paths.into_inner().unwrap()
 }
+/// Live symbol snapshot for a cache: the per-file symbols plus the derived
+/// project-level Laravel roles (never written back to the sidecar).
+fn derive_hot(cache: &Cache) -> BTreeMap<PathBuf, FileSymbols> {
+    let mut hot: BTreeMap<PathBuf, FileSymbols> = cache
+        .files
+        .iter()
+        .map(|(p, f)| (p.clone(), f.symbols.clone()))
+        .collect();
+    super::laravel::resolve_inherited_roles(&mut hot);
+    hot
+}
 impl Engine {
     pub fn open(dir: &Path) -> Result<Self> {
         let index = ProjectIndex::open_or_create(dir)?;
@@ -293,13 +304,7 @@ impl Engine {
             let manifest: ManifestHeader = serde_json::from_slice(&bytes).ok()?;
             Some(manifest.version == 1 && manifest.cache_sha256 == cache_sha256)
         })().unwrap_or(false);
-        let hot = Mutex::new(
-            cache
-                .files
-                .iter()
-                .map(|(p, f)| (p.clone(), f.symbols.clone()))
-                .collect(),
-        );
+        let hot = Mutex::new(derive_hot(&cache));
         Ok(Self {
             index,
             cache,
@@ -550,11 +555,7 @@ impl Engine {
             self.index.rollback()?;
             return Err(error);
         }
-        *self.hot.lock().unwrap() = next
-            .files
-            .iter()
-            .map(|(p, f)| (p.clone(), f.symbols.clone()))
-            .collect();
+        *self.hot.lock().unwrap() = derive_hot(&next);
         self.cache = next;
         // Tantivy already committed. Keep the live snapshot consistent even
         // if cache persistence fails; pending marker forces recovery on reopen.
