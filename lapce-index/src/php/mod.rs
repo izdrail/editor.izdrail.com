@@ -5,4 +5,5 @@ pub mod events;
 pub mod laravel;
 pub mod phpdoc_members;
 pub mod property_types;
+pub mod return_types;
 pub mod scanner;
