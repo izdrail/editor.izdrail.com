@@ -900,8 +900,15 @@ mod binding_tests {
             column: 0,
         }
     }
+    fn listener() -> PhpIndexSymbol {
+        let mut s = binding();
+        s.kind = "listener".into();
+        s.qualified = "App\\P::listener:App\\Pay=>App\\Mail".into();
+        s.attributes = vec!["laravel:listener:facade".into()];
+        s
+    }
     #[test]
-    fn a_binding_never_appears_in_any_completion_context() {
+    fn index_only_kinds_never_appear_in_any_completion_context() {
         for context in [
             Some(CursorContext::InstanceMember),
             Some(CursorContext::StaticMember),
@@ -912,10 +919,10 @@ mod binding_tests {
             let mut req = request("Pa", context.clone(), Some("App\\P".into()));
             req.owner = Some("App\\P".into());
             assert!(
-                candidates(&req, vec![binding()]).is_empty(),
+                candidates(&req, vec![binding(), listener()]).is_empty(),
                 "{context:?}"
             );
-            assert!(!query_filters(&req).0.iter().any(|k| k == "binding"));
+            assert!(!query_filters(&req).0.iter().any(|k| k == "binding" || k == "listener"));
         }
     }
 }

@@ -408,22 +408,20 @@ fn binding_kind(method: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+/// Short name of the `extends` parent, if any.
+fn parent_short_name<'a>(decl: Node, s: &'a str) -> Option<&'a str> {
+    let mut c = decl.walk();
+    let base = decl
+        .named_children(&mut c)
+        .find(|n| n.kind() == "base_clause")?
+        .named_child(0)?;
+    source(base, s).rsplit('\\').next()
+}
 fn is_provider(class: &Symbol, decl: Node, s: &str) -> bool {
     // A direct role, or an `extends` parent named *ServiceProvider. Traits
     // and interfaces (`use HandlesServiceProvider;`) never make a provider.
     class.attributes.iter().any(|a| a == "laravel:service-provider")
-        || {
-            let mut c = decl.walk();
-            decl.named_children(&mut c)
-                .find(|n| n.kind() == "base_clause")
-                .and_then(|n| n.named_child(0))
-                .is_some_and(|p| {
-                    source(p, s)
-                        .rsplit('\\')
-                        .next()
-                        .is_some_and(|n| n.ends_with("ServiceProvider"))
-                })
-        }
+        || parent_short_name(decl, s).is_some_and(|n| n.ends_with("ServiceProvider"))
 }
 /// `Foo::class` as a resolved class name. `self`, `static`, `parent` and
 /// dynamic scopes are not static evidence and give None.
@@ -449,6 +447,29 @@ fn class_constant(
     }
     Some(resolve(text, ns, symbols))
 }
+/// `return` statements in a closure body, not counting nested closures,
+/// arrow functions, functions or classes (their returns are not ours).
+fn count_returns(body: Node) -> usize {
+    let mut stack = vec![body];
+    let mut count = 0;
+    let mut visited = 0;
+    while let Some(n) = stack.pop() {
+        visited += 1;
+        if visited > 2_000 {
+            return usize::MAX;
+        }
+        match n.kind() {
+            "return_statement" => count += 1,
+            "anonymous_function" | "arrow_function" | "function_definition"
+            | "class_declaration" | "anonymous_class" => continue,
+            _ => {}
+        }
+        let mut c = n.walk();
+        let kids: Vec<_> = n.named_children(&mut c).collect();
+        stack.extend(kids);
+    }
+    count
+}
 /// The class a binding closure returns: an arrow function whose body is
 /// directly `new Foo`, or a closure whose last statement is `return new Foo`.
 /// Anything else (`return $app->make(X::class)`, `$x = new A; return $x;`,
@@ -463,6 +484,9 @@ fn created_class(
         "arrow_function" => closure.child_by_field_name("body")?,
         "anonymous_function" => {
             let body = closure.child_by_field_name("body")?;
+            if count_returns(body) != 1 {
+                return None;
+            }
             let mut c = body.walk();
             let last = body
                 .named_children(&mut c)
@@ -514,6 +538,9 @@ fn call_args<'a>(call: Node<'a>) -> Option<Vec<Node<'a>>> {
 /// by (path, byte), not by `qualified`: the same abstract bound twice in one
 /// provider repeats the qualified name.
 pub fn enrich_bindings(root: Node, s: &str, out: &mut FileSymbols, cancel: &AtomicBool) {
+    if !s.contains("ServiceProvider") {
+        return;
+    }
     let mut pending = vec![root];
     let mut visited = 0;
     let mut found: Vec<Symbol> = Vec::new();
@@ -707,13 +734,19 @@ fn listener_class(n: Node, s: &str, ns: &str, symbols: &[Symbol]) -> Option<Stri
 /// auto-discovered listeners, a class in a `Listeners` namespace whose
 /// `handle` or `__invoke` first parameter is a single class type. Closures,
 /// string events, wildcards and subscribers are left out. Index only: never
-/// completion or search.
+/// completion or search. Discovered edges are convention, not proof that the
+/// listener is registered. Edges are deduplicated by (listener, event), explicit
+/// registrations first, so a discovered edge never repeats a registered one.
 pub fn enrich_listeners(
     root: Node,
     s: &str,
     out: &mut FileSymbols,
     cancel: &AtomicBool,
 ) {
+    // Cheap prefilter: both listener sources need one of these words.
+    if !s.contains("ServiceProvider") && !s.contains("Listeners") {
+        return;
+    }
     let mut pending = vec![root];
     let mut visited = 0;
     let mut found: Vec<Symbol> = Vec::new();
@@ -752,7 +785,10 @@ pub fn enrich_listeners(
                 if found.len() >= MAX_LISTENERS {
                     break;
                 }
-                if member.kind() == "property_declaration" {
+                if member.kind() == "property_declaration"
+                    && parent_short_name(n, s)
+                        .is_some_and(|p| p.ends_with("EventServiceProvider"))
+                {
                     let mut pc = member.walk();
                     for element in member
                         .named_children(&mut pc)
@@ -877,6 +913,10 @@ pub fn enrich_listeners(
             }
         }
     }
+    let discovered = |l: &Symbol| l.attributes.first().is_some_and(|a| a.ends_with(":discovered"));
+    found.sort_by_key(|l| (discovered(l), l.byte));
+    let mut seen = std::collections::HashSet::new();
+    found.retain(|l| seen.insert((l.target.clone(), l.related.first().cloned())));
     found.sort_by_key(|b| b.byte);
     out.symbols.extend(found);
 }
@@ -1329,5 +1369,30 @@ mod tests {
         let text = format!("{EVENTS}protected $listen = [Paid::class => [Mail::class]]; }}");
         let off = super::super::scanner::scan_laravel(&text, &AtomicBool::new(false), false).unwrap();
         assert!(!off.symbols.iter().any(|s| s.kind == Kind::Listener));
+    }
+
+    #[test]
+    fn binding_closure_needs_exactly_one_return() {
+        let text = format!(
+            "{PROVIDER}public function register() {{ $this->app->bind(Pay::class, function ($app) {{ if ($x) {{ return new Other; }} return new Stripe; }}); $this->app->bind(Pay::class, function ($app) {{ $f = function () {{ return 1; }}; return new Stripe; }}); }} }}"
+        );
+        let b = bindings(&text);
+        assert_eq!(b.len(), 1, "{b:?}");
+        assert_eq!(b[0].target.as_deref(), Some("App\\Stripe"));
+    }
+    #[test]
+    fn listen_property_needs_an_event_service_provider_parent() {
+        let text = "<?php namespace A; use Illuminate\\Support\\ServiceProvider; use A\\Paid; use A\\Mail; class S extends ServiceProvider { protected $listen = [Paid::class => [Mail::class]]; public function boot() { \\Illuminate\\Support\\Facades\\Event::listen(Paid::class, Mail::class); } }";
+        let l = listeners(text);
+        // The facade call still counts for any provider; the property does not.
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!(l[0].attributes[0], "laravel:listener:facade");
+    }
+    #[test]
+    fn discovered_edge_does_not_repeat_a_registered_one() {
+        let text = "<?php namespace App\\Listeners; use App\\Events\\Paid; use Illuminate\\Foundation\\Support\\Providers\\EventServiceProvider; class Mail { public function handle(Paid $e) {} } class E extends EventServiceProvider { protected $listen = [Paid::class => [Mail::class]]; }";
+        let l = listeners(text);
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!(l[0].attributes[0], "laravel:listener:listen-property");
     }
 }
