@@ -1971,6 +1971,105 @@ impl EditorData {
             }
         }
 
+        // `$this->prop->member`, `fn(...)->member`, `collect(...)->member`: the
+        // proxy resolves the receiver's class (the hover rules: concrete class
+        // for a single binding), and exactly one symbol with that name is the
+        // target. Unresolved, ambiguous or missing falls back to the usual
+        // native lookup.
+        if native && crate::php_this_hover::supports_path(&path) {
+            let lookup = doc.syntax.with_untracked(|syntax| {
+                let context = (syntax.rev == doc.rev())
+                    .then(|| syntax.current_php_context())
+                    .flatten()?;
+                let (line, column) = doc.buffer.with_untracked(|buffer| {
+                    let line = buffer.line_of_offset(offset);
+                    (
+                        buffer.line_content(line).to_string(),
+                        offset - buffer.offset_of_line(line),
+                    )
+                });
+                if line.len() > 8192 || !context.completion_allowed(offset) {
+                    return None;
+                }
+                let (receiver, member) = crate::php_completion::call_member_at(&line, column)?;
+                let scope = context.completion_scope(offset);
+                Some((receiver, member, scope.class, scope.namespace))
+            });
+            if let Some((receiver, member, class, namespace)) = lookup {
+                use crate::php_completion::MemberReceiver as R;
+                let (container, receiver_property, receiver_function) = match receiver {
+                    R::Property(p) => (class, Some(p), None),
+                    R::Function(f) => (None, None, Some(f)),
+                    R::Class(c) => (Some(c), None, None),
+                };
+                let property_without_class = receiver_property.is_some() && container.is_none();
+                if !property_without_class {
+                    let editor = self.clone();
+                    let guard = request_current.clone();
+                    let expected = member.clone();
+                    let send = create_ext_action(
+                        self.scope,
+                        move |symbols: Vec<lapce_rpc::proxy::PhpIndexSymbol>| {
+                            if !guard() {
+                                return;
+                            }
+                            let mut targets = symbols
+                                .into_iter()
+                                .filter(|s| match s.kind.as_str() {
+                                    "method" => s.name.eq_ignore_ascii_case(&expected),
+                                    "property" => s.name.trim_start_matches('$') == expected,
+                                    _ => false,
+                                })
+                                .filter(|s| !s.attributes.iter().any(|a| a == "phpdoc:member"))
+                                .collect::<Vec<_>>();
+                            targets.sort_by_key(|s| (s.path.clone(), s.byte));
+                            targets.dedup_by(|a, b| a.path == b.path && a.byte == b.byte);
+                            if targets.len() == 1 {
+                                let target = targets.remove(0);
+                                editor.common.internal_command.send(
+                                    InternalCommand::JumpToLocation {
+                                        location: EditorLocation {
+                                            path: target.path,
+                                            position: Some(EditorPosition::Offset(target.byte)),
+                                            scroll_offset: None,
+                                            ignore_unconfirmed: true,
+                                            same_editor_tab: false,
+                                        },
+                                    },
+                                );
+                            } else {
+                                editor.go_to_definition_native(false);
+                            }
+                        },
+                    );
+                    self.common.proxy.request_async(
+                        lapce_rpc::proxy::ProxyRequest::PhpCompletionQuery {
+                            preferred_namespace: None,
+                            preferred_imports: vec![],
+                            token: member,
+                            kinds: vec!["method".into(), "property".into()],
+                            container,
+                            receiver_property,
+                            resolve_concrete: true,
+                            receiver_function,
+                            receiver_namespace: namespace,
+                            static_only: None,
+                            allow_nonpublic: false,
+                            limit: 1000,
+                        },
+                        move |result| {
+                            let symbols = match result {
+                                Ok(ProxyResponse::PhpIndexQuery { symbols, .. }) => symbols,
+                                _ => vec![],
+                            };
+                            send(symbols);
+                        },
+                    );
+                    return;
+                }
+            }
+        }
+
         // A Blade/Twig template or component under the cursor opens directly,
         // before any language server is asked.
         if let Some(root) = self.common.workspace.path.as_ref() {
