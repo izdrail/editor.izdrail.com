@@ -408,6 +408,15 @@ fn binding_kind(method: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+/// The `extends` parent exactly as written, if any.
+fn parent_name<'a>(decl: Node, s: &'a str) -> Option<&'a str> {
+    let mut c = decl.walk();
+    let base = decl
+        .named_children(&mut c)
+        .find(|n| n.kind() == "base_clause")?
+        .named_child(0)?;
+    Some(source(base, s))
+}
 /// Short name of the `extends` parent, if any.
 fn parent_short_name<'a>(decl: Node, s: &'a str) -> Option<&'a str> {
     let mut c = decl.walk();
@@ -736,7 +745,9 @@ fn listener_class(n: Node, s: &str, ns: &str, symbols: &[Symbol]) -> Option<Stri
 /// string events, wildcards and subscribers are left out. Index only: never
 /// completion or search. Discovered edges are convention, not proof that the
 /// listener is registered. Edges are deduplicated by (listener, event), explicit
-/// registrations first, so a discovered edge never repeats a registered one.
+/// registrations first, so within one file a discovered edge never repeats a
+/// registered one. Two `Event::listen` calls for the same event and listener
+/// with different methods collapse to one edge.
 pub fn enrich_listeners(
     root: Node,
     s: &str,
@@ -781,14 +792,21 @@ pub fn enrich_listeners(
         let mut c = body.walk();
         let members: Vec<_> = body.named_children(&mut c).collect();
         if is_provider(&class, n, s) {
+            // `$listen` is read only when the parent, resolved through the
+            // file's imports, is the framework EventServiceProvider or a class
+            // named *EventServiceProvider. The stock skeleton aliases it
+            // (`... EventServiceProvider as ServiceProvider`), so the written
+            // name alone is not enough. is_provider keeps the written-name rule.
+            let event_provider_parent = parent_name(n, s).is_some_and(|written| {
+                let full = resolve(written, &class.namespace, &out.symbols);
+                full == "Illuminate\\Foundation\\Support\\Providers\\EventServiceProvider"
+                    || full.rsplit('\\').next().is_some_and(|x| x.ends_with("EventServiceProvider"))
+            });
             for member in &members {
                 if found.len() >= MAX_LISTENERS {
                     break;
                 }
-                if member.kind() == "property_declaration"
-                    && parent_short_name(n, s)
-                        .is_some_and(|p| p.ends_with("EventServiceProvider"))
-                {
+                if member.kind() == "property_declaration" && event_provider_parent {
                     let mut pc = member.walk();
                     for element in member
                         .named_children(&mut pc)
@@ -1394,5 +1412,18 @@ mod tests {
         let l = listeners(text);
         assert_eq!(l.len(), 1, "{l:?}");
         assert_eq!(l[0].attributes[0], "laravel:listener:listen-property");
+    }
+
+    #[test]
+    fn stock_alias_skeleton_keeps_its_listen_edges() {
+        let text = "<?php namespace App\\Providers; use Illuminate\\Foundation\\Support\\Providers\\EventServiceProvider as ServiceProvider; use App\\Events\\Paid; use App\\Listeners\\Mail; class EventServiceProvider extends ServiceProvider { protected $listen = [Paid::class => [Mail::class]]; }";
+        let l = listeners(text);
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!(l[0].attributes[0], "laravel:listener:listen-property");
+    }
+    #[test]
+    fn plain_service_provider_alias_gives_no_listen_edges() {
+        let text = "<?php namespace App\\Providers; use Illuminate\\Support\\ServiceProvider; use App\\Events\\Paid; use App\\Listeners\\Mail; class AppServiceProvider extends ServiceProvider { protected $listen = [Paid::class => [Mail::class]]; }";
+        assert!(listeners(text).is_empty());
     }
 }
