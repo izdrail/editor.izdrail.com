@@ -181,8 +181,15 @@ pub fn index_help(name: &str, symbols: &[lapce_rpc::proxy::PhpIndexSymbol]) -> O
     let vis = s.visibility.as_deref().unwrap_or("public");
     let stat = if s.is_static { " static" } else { "" };
     let what = if documented(s) { "documented " } else { "" };
+    // Set by the proxy when the property's type came from a container binding.
+    let via = s
+        .attributes
+        .iter()
+        .find_map(|a| a.strip_prefix("php:via-binding:"))
+        .map(|b| format!("\n\nvia binding: {}", b.replace('>', " -> ")))
+        .unwrap_or_default();
     Some(format!(
-        "**{what}{vis}{stat} {}** `{owner}::{}`\n\n{}:{}",
+        "**{what}{vis}{stat} {}** `{owner}::{}`{via}\n\n{}:{}",
         s.kind,
         s.name,
         s.path.display(),
@@ -254,6 +261,34 @@ pub fn help(text: &str, line: &str, col: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn index_help_matches_the_exact_name_and_labels_bindings() {
+        let sym = |name: &str, attrs: &[&str]| lapce_rpc::proxy::PhpIndexSymbol {
+            path: "A.php".into(),
+            name: name.into(),
+            qualified: format!("App\\Repo::{name}"),
+            kind: "method".into(),
+            namespace: "App".into(),
+            container: Some("App\\Repo".into()),
+            visibility: Some("public".into()),
+            is_static: false,
+            alias: None,
+            target: None,
+            attributes: attrs.iter().map(|a| a.to_string()).collect(),
+            byte: 0,
+            end: 1,
+            line: 0,
+            column: 0,
+        };
+        // A prefix query also returns findOrFail; hover must pick `find`.
+        let md = super::index_help("find", &[sym("findOrFail", &[]), sym("find", &[])]).unwrap();
+        assert!(md.contains("App\\Repo::find`") && !md.contains("findOrFail"), "{md}");
+        assert!(super::index_help("fin", &[sym("find", &[])]).is_none());
+        assert!(!md.contains("via binding"));
+        let md = super::index_help("find", &[sym("find", &["php:via-binding:App\\Repo>App\\SqlRepo"])]).unwrap();
+        assert!(md.contains("via binding: App\\Repo -> App\\SqlRepo"), "{md}");
+    }
+
     #[test]
     fn property_member_exact_shapes() {
         let at = |line: &str, needle: &str| super::property_member_at(line, line.find(needle).unwrap() + 1);

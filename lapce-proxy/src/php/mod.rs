@@ -28,6 +28,9 @@ struct Owner {
     epoch: Arc<AtomicU64>,
     snapshot: Arc<Mutex<Snapshot>>,
 }
+/// Attribute added to hover results whose type came from a container binding:
+/// `php:via-binding:<declared>><concrete>`.
+pub const VIA_BINDING: &str = "php:via-binding:";
 /// Result of [`Manager::property_owner`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PropertyOwner {
@@ -295,6 +298,8 @@ impl Manager {
             }
         }
         let declared = declared?.clone();
+        // Contextual bindings (->when()->needs()) are not indexed, so a single
+        // binding can be the wrong answer for one consumer.
         let suffix = format!("::binding:{}", declared.to_lowercase());
         let targets: BTreeSet<&String> = bindings
             .iter()
@@ -326,16 +331,28 @@ impl Manager {
         limit: usize,
     ) -> (String, Vec<lapce_rpc::proxy::PhpIndexSymbol>) {
         match self.property_owner(class, property) {
-            Some(owner) => self.completion_query_scoped(
-                preferred_namespace,
-                preferred_imports,
-                token,
-                kinds,
-                Some(if concrete { &owner.resolved } else { &owner.declared }),
-                static_only,
-                allow_nonpublic,
-                limit,
-            ),
+            Some(owner) => {
+                let (state, mut symbols) = self.completion_query_scoped(
+                    preferred_namespace,
+                    preferred_imports,
+                    token,
+                    kinds,
+                    Some(if concrete { &owner.resolved } else { &owner.declared }),
+                    static_only,
+                    allow_nonpublic,
+                    limit,
+                );
+                // Contextual bindings (->when()->needs()) are not indexed, so
+                // a single-binding answer can be wrong for one consumer. Mark
+                // the source so hover can say where the type came from.
+                if concrete && owner.resolved != owner.declared {
+                    let mark = format!("{VIA_BINDING}{}>{}", owner.declared, owner.resolved);
+                    for s in &mut symbols {
+                        s.attributes.push(mark.clone());
+                    }
+                }
+                (state, symbols)
+            }
             None => (self.0.snapshot.lock().unwrap().state.clone(), vec![]),
         }
     }
@@ -1072,6 +1089,13 @@ mod tests {
         assert!(state.starts_with("ready:"), "{state}");
         let names = symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>();
         assert_eq!(names, ["send"]);
+        // No binding: declared == resolved, nothing is marked, concrete or not.
+        assert!(symbols.iter().all(|s| s.attributes.is_empty()));
+        let (_, concrete) = manager.completion_query_receiver(
+            "App\\C", "mailer", true, None, &[], "", &["method".into()], None, false, 100,
+        );
+        assert_eq!(concrete.len(), 1);
+        assert!(concrete[0].attributes.iter().all(|a| !a.starts_with(VIA_BINDING)));
         // Unknown property: normal state, no members, no fallback to C.
         let (state, symbols) = manager.completion_query_receiver(
             "App\\C", "nope", false, None, &[], "", &["method".into()], None, false, 100,
