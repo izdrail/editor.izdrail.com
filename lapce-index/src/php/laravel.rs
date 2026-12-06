@@ -1351,7 +1351,10 @@ mod tests {
                 l[i].attributes[0].clone(),
             )
         };
-        assert_eq!(l.len(), 5, "{l:?}");
+        // Identical (event, listener) pairs from several sources collapse to
+        // one row, the earliest source wins: the two Paid facade calls repeat
+        // Paid=>Mail and Paid=>Log from $listen.
+        assert_eq!(l.len(), 3, "{l:?}");
         assert_eq!(
             row(0),
             (
@@ -1362,8 +1365,18 @@ mod tests {
         );
         assert_eq!(row(1).1, "App\\Listeners\\Log");
         assert_eq!(row(2).0, "App\\Events\\Gone");
-        assert_eq!(row(3), ("App\\Events\\Paid".into(), "App\\Listeners\\Log".into(), "laravel:listener:facade".into()));
-        assert_eq!(row(4).1, "App\\Listeners\\Mail");
+        // Facade calls alone: string events, closures and extra arguments are
+        // skipped, [Class, 'method'] gives the class.
+        let only = format!(
+            "{EVENTS}public function boot() {{ Event::listen(Paid::class, Log::class); Event::listen(Paid::class, [Mail::class, 'send']); Event::listen('x', Log::class); Event::listen(Paid::class, fn() => 1); }} }}"
+        );
+        let f = listeners(&only);
+        assert_eq!(f.len(), 2, "{f:?}");
+        assert_eq!(
+            (f[0].related[0].as_str(), f[0].target.as_deref(), f[0].attributes[0].as_str()),
+            ("App\\Events\\Paid", Some("App\\Listeners\\Log"), "laravel:listener:facade")
+        );
+        assert_eq!(f[1].target.as_deref(), Some("App\\Listeners\\Mail"));
         assert_eq!(l[0].container.as_deref(), Some("App\\Providers\\E"));
         assert_eq!(l[0].name, "Paid");
     }

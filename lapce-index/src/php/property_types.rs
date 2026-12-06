@@ -181,7 +181,7 @@ mod tests {
     #[test]
     fn promoted_parameters_become_typed_properties() {
         let out = scan(&format!(
-            "{HEAD}class C {{ public function __construct(private readonly UserRepo $repo, protected ?Mail $mail, public int $n, public $loose, \\App\\Other $full, A|B $union) {{}} }}"
+            "{HEAD}class C {{ public function __construct(private readonly UserRepo $repo, protected ?Mail $mail, public int $n, public $loose, public \\App\\Other $full, public A|B $union) {{}} }}"
         ));
         let repo = prop(&out, "App\\Http\\C::$repo");
         assert_eq!(repo.len(), 1);
