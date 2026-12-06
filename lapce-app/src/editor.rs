@@ -1949,6 +1949,7 @@ impl EditorData {
                         token: name,
                         kinds: vec!["method".into()],
                         container: Some(owner),
+                        receiver_property: None,
                         static_only: Some(true),
                         allow_nonpublic: false,
                         limit: 1000,
@@ -4248,6 +4249,8 @@ impl EditorData {
                 request.import_context = request.source.as_deref().map(lapce_php::import::ImportContext::parse);
             }
             let receiver = crate::php_completion::receiver(&prefix);
+            let property_receiver = crate::php_completion::this_property_receiver(&prefix)
+                .zip(scope.class.clone());
             if matches!(
                 request.context,
                 Some(
@@ -4293,6 +4296,15 @@ impl EditorData {
                     }
                     _ => None,
                 };
+            }
+            if receiver.is_empty()
+                && matches!(request.context, Some(lapce_php::CursorContext::InstanceMember))
+            {
+                if let Some((property, class)) = property_receiver {
+                    request.owner = Some(class);
+                    request.receiver_property = Some(property);
+                    request.allow_nonpublic = false;
+                }
             }
             request.variables = scope.variables;
             request.unsaved = doc.syntax.with_untracked(|s| {
@@ -4692,6 +4704,7 @@ impl EditorData {
         }
         let (kinds, static_only) = crate::php_completion::query_filters(&request);
         let container = request.owner.clone();
+        let receiver_property = request.receiver_property.clone();
         let allow_nonpublic = request.allow_nonpublic;
         let scoped = crate::php_completion::class_position(&request);
         let preferred_namespace = (scoped && !request.current_namespace.is_empty()).then(|| request.current_namespace.clone());
@@ -4753,6 +4766,7 @@ impl EditorData {
                     token: prefix,
                     kinds,
                     container,
+                    receiver_property,
                     static_only,
                     allow_nonpublic,
                     limit: 1000,
@@ -7073,6 +7087,7 @@ impl EditorData {
                                 token: member.clone(),
                                 kinds: vec!["method".into(), "property".into()],
                                 container: Some(owner),
+                                receiver_property: None,
                                 static_only: None,
                                 allow_nonpublic: true,
                                 limit: 1000,

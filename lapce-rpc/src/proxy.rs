@@ -120,6 +120,11 @@ pub enum ProxyRequest {
         token: String,
         kinds: Vec<String>,
         container: Option<String>,
+        /// `$this->name->` receiver: `container` is the enclosing class and
+        /// the proxy resolves the declared type of property `name` there.
+        /// Unresolvable gives no candidates, never `container` itself.
+        #[serde(default)]
+        receiver_property: Option<String>,
         static_only: Option<bool>,
         allow_nonpublic: bool,
         limit: usize,

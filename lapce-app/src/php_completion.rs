@@ -6,6 +6,9 @@ use lsp_types::{CompletionItem, CompletionItemKind as K};
 pub struct Request {
     pub context: Option<CursorContext>,
     pub owner: Option<String>,
+    /// Set for `$this->name->`: `owner` is then the enclosing class and the
+    /// proxy resolves the property's declared type.
+    pub receiver_property: Option<String>,
     pub allow_nonpublic: bool,
     pub namespace: bool,
     pub variables: Vec<String>,
@@ -76,6 +79,7 @@ pub fn request(
     Request {
         context,
         owner,
+        receiver_property: None,
         allow_nonpublic: matches!(receiver, "$this" | "self" | "static" | "parent"),
         namespace: token.contains('\\'),
         variables: vec![],
@@ -87,6 +91,42 @@ pub fn request(
         current_namespace: String::new(),
         imports: Default::default(),
     }
+}
+/// Matches exactly `$this->name->` or `$this?->name?->` (with the member being
+/// typed after it). Deeper chains, other receivers and anything glued to
+/// `$this` give None.
+pub fn this_property_receiver(prefix: &str) -> Option<String> {
+    let ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '\\');
+    let trim = prefix.trim_end();
+    let before = trim.trim_end_matches(ident).trim_end();
+    let expr = before
+        .strip_suffix("?->")
+        .or_else(|| before.strip_suffix("->"))?
+        .trim_end();
+    let name_len = expr
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .map(char::len_utf8)
+        .sum::<usize>();
+    let name = &expr[expr.len() - name_len..];
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let head = expr[..expr.len() - name_len].trim_end();
+    let head = head
+        .strip_suffix("?->")
+        .or_else(|| head.strip_suffix("->"))?
+        .trim_end();
+    let rest = head.strip_suffix("$this")?;
+    if rest
+        .chars()
+        .last()
+        .is_some_and(|c| ident(c) || matches!(c, '>' | ':'))
+    {
+        return None;
+    }
+    Some(name.to_owned())
 }
 pub fn immediate(prefix: &str) -> bool {
     let t = prefix.trim_end();
@@ -594,6 +634,51 @@ pub fn query_filters(request: &Request) -> (Vec<String>, Option<bool>) {
         },
     )
 }
+#[cfg(test)]
+mod property_receiver_tests {
+    use super::*;
+    #[test]
+    fn exact_shapes() {
+        for (prefix, want) in [
+            ("$this->repo->", "repo"),
+            ("$this->repo->fi", "repo"),
+            ("$this?->repo->", "repo"),
+            ("$this->repo?->", "repo"),
+            ("$this?->repo?->ba", "repo"),
+            ("$x = 1; $this->_r2->", "_r2"),
+            ("foo($this->repo->", "repo"),
+        ] {
+            assert_eq!(this_property_receiver(prefix).as_deref(), Some(want), "{prefix}");
+        }
+    }
+    #[test]
+    fn deeper_and_other_receivers_refused() {
+        for prefix in [
+            "$this->a->b->",
+            "$this->a->b->c",
+            "$this->",
+            "$this->repo",
+            "$other->repo->",
+            "$thisx->repo->",
+            "$a$this->repo->",
+            "$a->$this->repo->",
+            "A::$this->repo->",
+            "$this->repo()->",
+            "$this->repo[0]->",
+            "self::$repo->",
+            "$this->1->",
+            "->repo->",
+        ] {
+            assert_eq!(this_property_receiver(prefix), None, "{prefix}");
+        }
+    }
+    #[test]
+    fn plain_request_never_sets_it() {
+        let r = request("$this->repo->", Some(CursorContext::InstanceMember), Some("App\\C".into()));
+        assert!(r.owner.is_none() && r.receiver_property.is_none());
+    }
+}
+
 #[cfg(test)]
 mod chain_tests {
     use super::*;
