@@ -469,6 +469,7 @@ impl ProxyHandler for Dispatcher {
                 kinds,
                 container,
                 receiver_property,
+                resolve_concrete,
                 static_only,
                 allow_nonpublic,
                 limit,
@@ -484,6 +485,7 @@ impl ProxyHandler for Dispatcher {
                                 return index.completion_query_receiver(
                                     class,
                                     property,
+                                    resolve_concrete,
                                     preferred_namespace.as_deref(),
                                     &preferred_imports,
                                     &token,
@@ -495,7 +497,7 @@ impl ProxyHandler for Dispatcher {
                             }
                             if receiver_property.is_some() {
                                 return index.completion_query_receiver(
-                                    "", "", None, &[], "", &[], None, false, 0,
+                                    "", "", false, None, &[], "", &[], None, false, 0,
                                 );
                             }
                             index.completion_query_scoped(

@@ -1950,6 +1950,7 @@ impl EditorData {
                         kinds: vec!["method".into()],
                         container: Some(owner),
                         receiver_property: None,
+                        resolve_concrete: false,
                         static_only: Some(true),
                         allow_nonpublic: false,
                         limit: 1000,
@@ -4768,6 +4769,7 @@ impl EditorData {
                     kinds,
                     container,
                     receiver_property,
+                    resolve_concrete: false,
                     static_only,
                     allow_nonpublic,
                     limit: 1000,
@@ -7013,18 +7015,24 @@ impl EditorData {
         // `$this->member` with no same-file answer and no server answer:
         // ask the project index, which also knows inherited, trait and
         // docblock members. Skipped when the same-file fallback answered.
-        let index_query: Option<(String, String)> = if fallback.is_none()
+        let index_query: Option<(String, String, Option<String>)> = if fallback.is_none()
             && crate::php_this_hover::supports_path(&path)
         {
             (|| {
-                let member = doc.buffer.with_untracked(|buffer| {
+                // (member, property): `$this->member` or `$this->property->member`.
+                let (member, property) = doc.buffer.with_untracked(|buffer| {
                     let line = buffer.line_of_offset(offset);
                     let line_text = buffer.line_content(line).to_string();
                     if line_text.len() > 8192 {
                         return None;
                     }
                     let col = offset - buffer.offset_of_line(line);
-                    crate::php_this_hover::member_at(&line_text, col).map(str::to_owned)
+                    crate::php_this_hover::member_at(&line_text, col)
+                        .map(|m| (m.to_owned(), None))
+                        .or_else(|| {
+                            crate::php_this_hover::property_member_at(&line_text, col)
+                                .map(|(p, m)| (m.to_owned(), Some(p.to_owned())))
+                        })
                 })?;
                 let owner = doc.syntax.with_untracked(|s| {
                     (s.rev == doc.rev())
@@ -7032,7 +7040,7 @@ impl EditorData {
                         .flatten()
                         .and_then(|context| context.completion_scope(offset).class)
                 })?;
-                Some((owner, member))
+                Some((owner, member, property))
             })()
         } else {
             None
@@ -7080,7 +7088,7 @@ impl EditorData {
                 (Some(c), _) if !c.is_empty() => c,
                 (_, Some(md)) => parse_markdown(&md, 1.8, &config.get_untracked()),
                 _ => {
-                    if let Some((owner, member)) = index_query {
+                    if let Some((owner, member, index_property)) = index_query {
                         index_proxy.request_async(
                             lapce_rpc::proxy::ProxyRequest::PhpCompletionQuery {
                                 preferred_namespace: None,
@@ -7088,9 +7096,10 @@ impl EditorData {
                                 token: member.clone(),
                                 kinds: vec!["method".into(), "property".into()],
                                 container: Some(owner),
-                                receiver_property: None,
+                                receiver_property: index_property.clone(),
+                                resolve_concrete: true,
                                 static_only: None,
-                                allow_nonpublic: true,
+                                allow_nonpublic: index_property.is_none(),
                                 limit: 1000,
                             },
                             move |response| {

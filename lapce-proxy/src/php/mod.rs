@@ -316,6 +316,7 @@ impl Manager {
         &self,
         class: &str,
         property: &str,
+        concrete: bool,
         preferred_namespace: Option<&str>,
         preferred_imports: &[String],
         token: &str,
@@ -330,7 +331,7 @@ impl Manager {
                 preferred_imports,
                 token,
                 kinds,
-                Some(&owner.declared),
+                Some(if concrete { &owner.resolved } else { &owner.declared }),
                 static_only,
                 allow_nonpublic,
                 limit,
@@ -1066,14 +1067,14 @@ mod tests {
             Some("App\\Mailer".to_string())
         );
         let (state, symbols) = manager.completion_query_receiver(
-            "App\\C", "mailer", None, &[], "", &["method".into()], None, false, 100,
+            "App\\C", "mailer", false, None, &[], "", &["method".into()], None, false, 100,
         );
         assert!(state.starts_with("ready:"), "{state}");
         let names = symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>();
         assert_eq!(names, ["send"]);
         // Unknown property: normal state, no members, no fallback to C.
         let (state, symbols) = manager.completion_query_receiver(
-            "App\\C", "nope", None, &[], "", &["method".into()], None, false, 100,
+            "App\\C", "nope", false, None, &[], "", &["method".into()], None, false, 100,
         );
         assert!(state.starts_with("ready:"), "{state}");
         assert!(symbols.is_empty());

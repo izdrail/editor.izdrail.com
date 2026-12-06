@@ -126,6 +126,10 @@ pub enum ProxyRequest {
         /// candidates, never `container` itself.
         #[serde(default)]
         receiver_property: Option<String>,
+        /// With `receiver_property`: use the concrete class from a single
+        /// container binding (hover) instead of the declared type.
+        #[serde(default)]
+        resolve_concrete: bool,
         static_only: Option<bool>,
         allow_nonpublic: bool,
         limit: usize,

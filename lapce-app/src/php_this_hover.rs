@@ -48,6 +48,43 @@ pub fn member_at(line: &str, col: usize) -> Option<&str> {
     (s < e && (before.ends_with("$this->") || before.ends_with("$this?->"))).then(|| &line[s..e])
 }
 
+/// `(property, member)` when `col` is on `member` in `$this->property->member`
+/// (or `?->`). Exactly one property hop on `$this`; deeper chains and other
+/// receivers give None.
+pub fn property_member_at(line: &str, col: usize) -> Option<(&str, &str)> {
+    let mut col = col.min(line.len());
+    while !line.is_char_boundary(col) {
+        col -= 1;
+    }
+    let mut s = col;
+    while let Some(c) = line[..s].chars().next_back() {
+        if is_name(c) { s -= c.len_utf8() } else { break }
+    }
+    let mut e = col;
+    while let Some(c) = line[e..].chars().next() {
+        if is_name(c) { e += c.len_utf8() } else { break }
+    }
+    if s >= e {
+        return None;
+    }
+    let member = &line[s..e];
+    let before = line[..s].strip_suffix("?->").or_else(|| line[..s].strip_suffix("->"))?;
+    let mut ps = before.len();
+    while let Some(c) = before[..ps].chars().next_back() {
+        if is_name(c) { ps -= c.len_utf8() } else { break }
+    }
+    let property = &before[ps..];
+    if property.is_empty() || property.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let head = before[..ps].strip_suffix("?->").or_else(|| before[..ps].strip_suffix("->"))?;
+    let rest = head.strip_suffix("$this")?;
+    if rest.chars().last().is_some_and(|c| is_name(c) || matches!(c, '$' | '>' | ':' | '\\')) {
+        return None;
+    }
+    Some((property, member))
+}
+
 fn model_notes(text: &str, name: &str) -> Vec<String> {
     let mut notes = Vec::new();
     let mut list: Option<&str> = None;
@@ -217,6 +254,24 @@ pub fn help(text: &str, line: &str, col: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn property_member_exact_shapes() {
+        let at = |line: &str, needle: &str| super::property_member_at(line, line.find(needle).unwrap() + 1);
+        assert_eq!(at("        $this->repo->find($id);", "find"), Some(("repo", "find")));
+        assert_eq!(at("$this?->repo?->find()", "find"), Some(("repo", "find")));
+        assert_eq!(at("x($this->r2->count)", "count"), Some(("r2", "count")));
+        for (line, needle) in [
+            ("$this->a->b->c()", "c()"),
+            ("$other->repo->find()", "find"),
+            ("$thisx->repo->find()", "find"),
+            ("A::$this->repo->find()", "find"),
+            ("$this->repo()->find()", "find"),
+            ("$this->repo->", "repo"),
+        ] {
+            assert_eq!(at(line, needle), None, "{line}");
+        }
+    }
+
     #[test]
     fn fallback_paths_follow_php_syntax_but_exclude_blade() {
         use std::path::Path;
