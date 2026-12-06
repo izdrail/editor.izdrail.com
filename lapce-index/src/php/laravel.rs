@@ -634,6 +634,252 @@ pub fn enrich_bindings(root: Node, s: &str, out: &mut FileSymbols, cancel: &Atom
     found.sort_by_key(|b| b.byte);
     out.symbols.extend(found);
 }
+// --------------------------------------------------------------- listeners
+
+const EVENT_FACADE: &str = "Illuminate\\Support\\Facades\\Event";
+const MAX_LISTENERS: usize = 4096;
+const BUILTIN_TYPES: &[&str] = &[
+    "string", "int", "float", "bool", "array", "mixed", "object", "callable",
+    "iterable", "null", "false", "true", "void", "never", "self", "static",
+    "parent",
+];
+/// Resolved class name of an attribute-free type node, None for builtin,
+/// nullable, union and intersection types.
+fn plain_type(n: Node, s: &str, ns: &str, symbols: &[Symbol]) -> Option<String> {
+    let text = source(n, s).trim();
+    if text.is_empty()
+        || text.contains(['|', '&', '?', '(', ' '])
+        || BUILTIN_TYPES.contains(&text.to_ascii_lowercase().as_str())
+    {
+        return None;
+    }
+    Some(resolve(text, ns, symbols))
+}
+fn listener_symbol(
+    container: &Symbol,
+    event: &str,
+    listener: &str,
+    how: &str,
+    at: Node,
+) -> Symbol {
+    let start = at.start_position();
+    Symbol {
+        name: event.rsplit('\\').next().unwrap_or(event).to_owned(),
+        qualified: format!("{}::listener:{event}=>{listener}", container.qualified),
+        kind: Kind::Listener,
+        namespace: container.namespace.clone(),
+        container: Some(container.qualified.clone()),
+        visibility: None,
+        is_static: false,
+        alias: None,
+        target: Some(listener.to_owned()),
+        attributes: vec![format!("laravel:listener:{how}")],
+        related: vec![event.to_owned()],
+        byte: at.start_byte(),
+        end: at.end_byte(),
+        line: start.row,
+        column: start.column,
+    }
+}
+/// First class constant of `Foo::class` or `[Foo::class, 'method']`.
+fn listener_class(n: Node, s: &str, ns: &str, symbols: &[Symbol]) -> Option<String> {
+    if let Some(c) = class_constant(n, s, ns, symbols) {
+        return Some(c);
+    }
+    if n.kind() == "array_creation_expression" && n.named_child_count() == 2 {
+        let first = n.named_child(0)?;
+        let inner = if first.kind() == "array_element_initializer"
+            && first.named_child_count() == 1
+        {
+            first.named_child(0)?
+        } else {
+            return None;
+        };
+        return class_constant(inner, s, ns, symbols);
+    }
+    None
+}
+/// Index static event to listener edges as `Kind::Listener` symbols (target =
+/// the listener class, related = the event class, container = the declaring
+/// class), from: `protected $listen = [Event::class => [Listener::class]]` in
+/// a service provider; `Event::listen(Event::class, Listener::class)` and
+/// `[Listener::class, 'method']` in a provider's register()/boot(); and
+/// auto-discovered listeners, a class in a `Listeners` namespace whose
+/// `handle` or `__invoke` first parameter is a single class type. Closures,
+/// string events, wildcards and subscribers are left out. Index only: never
+/// completion or search.
+pub fn enrich_listeners(
+    root: Node,
+    s: &str,
+    out: &mut FileSymbols,
+    cancel: &AtomicBool,
+) {
+    let mut pending = vec![root];
+    let mut visited = 0;
+    let mut found: Vec<Symbol> = Vec::new();
+    while let Some(n) = pending.pop() {
+        visited += 1;
+        if visited > 50_000 || cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        if n.kind() != "class_declaration" {
+            let mut c = n.walk();
+            pending.extend(n.named_children(&mut c));
+            continue;
+        }
+        let Some(name_node) = n.child_by_field_name("name") else {
+            continue;
+        };
+        let Some(class) = out
+            .symbols
+            .iter()
+            .find(|sym| {
+                sym.kind == Kind::Class
+                    && sym.byte == name_node.start_byte()
+                    && sym.name == source(name_node, s)
+            })
+            .cloned()
+        else {
+            continue;
+        };
+        let Some(body) = n.child_by_field_name("body") else {
+            continue;
+        };
+        let mut c = body.walk();
+        let members: Vec<_> = body.named_children(&mut c).collect();
+        if is_provider(&class, n, s) {
+            for member in &members {
+                if found.len() >= MAX_LISTENERS {
+                    break;
+                }
+                if member.kind() == "property_declaration" {
+                    let mut pc = member.walk();
+                    for element in member
+                        .named_children(&mut pc)
+                        .filter(|e| e.kind() == "property_element")
+                    {
+                        let is_listen = element
+                            .child_by_field_name("name")
+                            .is_some_and(|v| source(v, s) == "$listen");
+                        let Some(map) = element
+                            .child_by_field_name("default_value")
+                            .filter(|_| is_listen)
+                        else {
+                            continue;
+                        };
+                        let mut ec = map.walk();
+                        for entry in map
+                            .named_children(&mut ec)
+                            .filter(|e| e.kind() == "array_element_initializer")
+                        {
+                            if entry.named_child_count() != 2 {
+                                continue;
+                            }
+                            let (Some(key), Some(list)) =
+                                (entry.named_child(0), entry.named_child(1))
+                            else {
+                                continue;
+                            };
+                            let Some(event) =
+                                class_constant(key, s, &class.namespace, &out.symbols)
+                            else {
+                                continue;
+                            };
+                            if list.kind() != "array_creation_expression" {
+                                continue;
+                            }
+                            let mut lc = list.walk();
+                            for item in list
+                                .named_children(&mut lc)
+                                .filter(|e| e.kind() == "array_element_initializer")
+                            {
+                                if item.named_child_count() != 1 {
+                                    continue;
+                                }
+                                if let Some(listener) = item.named_child(0).and_then(|v| {
+                                    class_constant(v, s, &class.namespace, &out.symbols)
+                                }) {
+                                    found.push(listener_symbol(
+                                        &class, &event, &listener, "listen-property", item,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                let is_hook = member.kind() == "method_declaration"
+                    && class_name(*member, s)
+                        .is_some_and(|n| matches!(n, "register" | "boot"));
+                if !is_hook {
+                    continue;
+                }
+                let mut stack = vec![*member];
+                let mut seen = 0;
+                while let Some(node) = stack.pop() {
+                    seen += 1;
+                    if seen > 20_000 || found.len() >= MAX_LISTENERS {
+                        break;
+                    }
+                    if node.kind() == "scoped_call_expression"
+                        && node.child_by_field_name("name").is_some_and(|m| source(m, s) == "listen")
+                        && node.child_by_field_name("scope").is_some_and(|sc| {
+                            resolve(source(sc, s), &class.namespace, &out.symbols)
+                                == EVENT_FACADE
+                        })
+                    {
+                        if let Some(args) = call_args(node) {
+                            if args.len() == 2 {
+                                let event = class_constant(args[0], s, &class.namespace, &out.symbols);
+                                let listener = listener_class(args[1], s, &class.namespace, &out.symbols);
+                                if let (Some(event), Some(listener)) = (event, listener) {
+                                    found.push(listener_symbol(
+                                        &class, &event, &listener, "facade", node,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    let mut c = node.walk();
+                    let kids: Vec<_> = node.named_children(&mut c).collect();
+                    stack.extend(kids.into_iter().rev());
+                }
+            }
+        }
+        // Auto-discovered listeners.
+        if class.namespace.split('\\').any(|p| p == "Listeners") {
+            for member in &members {
+                if found.len() >= MAX_LISTENERS {
+                    break;
+                }
+                if member.kind() != "method_declaration"
+                    || !class_name(*member, s).is_some_and(|n| matches!(n, "handle" | "__invoke"))
+                {
+                    continue;
+                }
+                let Some(params) = member.child_by_field_name("parameters") else {
+                    continue;
+                };
+                let mut pc = params.walk();
+                let Some(first) = params.named_children(&mut pc).next() else {
+                    continue;
+                };
+                if first.kind() != "simple_parameter" {
+                    continue;
+                }
+                if let Some(event) = first
+                    .child_by_field_name("type")
+                    .and_then(|t| plain_type(t, s, &class.namespace, &out.symbols))
+                {
+                    found.push(listener_symbol(
+                        &class, &event, &class.qualified, "discovered", *member,
+                    ));
+                }
+            }
+        }
+    }
+    found.sort_by_key(|b| b.byte);
+    out.symbols.extend(found);
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1024,5 +1270,64 @@ mod tests {
     fn a_used_trait_named_like_a_provider_is_not_a_provider() {
         let text = "<?php namespace A; use X\\HandlesServiceProvider; class P { use HandlesServiceProvider; public function register() { $this->app->bind(X::class, Y::class); } }";
         assert!(bindings(text).is_empty());
+    }
+    fn listeners(text: &str) -> Vec<Symbol> {
+        super::super::scanner::scan_laravel(text, &AtomicBool::new(false), true)
+            .unwrap()
+            .symbols
+            .into_iter()
+            .filter(|s| s.kind == Kind::Listener)
+            .collect()
+    }
+    const EVENTS: &str = "<?php namespace App\\Providers; use Illuminate\\Foundation\\Support\\Providers\\EventServiceProvider; use Illuminate\\Support\\Facades\\Event; use App\\Events\\Paid; use App\\Listeners\\Mail; use App\\Listeners\\Log;\nclass E extends EventServiceProvider {\n";
+    #[test]
+    fn listeners_from_listen_property_and_facade() {
+        let text = format!(
+            "{EVENTS}protected $listen = [Paid::class => [Mail::class, Log::class], \\App\\Events\\Gone::class => [Log::class]];\n public function boot() {{ Event::listen(Paid::class, Log::class); Event::listen(Paid::class, [Mail::class, 'send']); Event::listen('x', Log::class); Event::listen(Paid::class, fn() => 1); }} }}"
+        );
+        let l = listeners(&text);
+        let row = |i: usize| {
+            (
+                l[i].related[0].clone(),
+                l[i].target.clone().unwrap(),
+                l[i].attributes[0].clone(),
+            )
+        };
+        assert_eq!(l.len(), 5, "{l:?}");
+        assert_eq!(
+            row(0),
+            (
+                "App\\Events\\Paid".into(),
+                "App\\Listeners\\Mail".into(),
+                "laravel:listener:listen-property".into()
+            )
+        );
+        assert_eq!(row(1).1, "App\\Listeners\\Log");
+        assert_eq!(row(2).0, "App\\Events\\Gone");
+        assert_eq!(row(3), ("App\\Events\\Paid".into(), "App\\Listeners\\Log".into(), "laravel:listener:facade".into()));
+        assert_eq!(row(4).1, "App\\Listeners\\Mail");
+        assert_eq!(l[0].container.as_deref(), Some("App\\Providers\\E"));
+        assert_eq!(l[0].name, "Paid");
+    }
+    #[test]
+    fn listeners_discovered_from_handle_type() {
+        let text = "<?php namespace App\\Listeners; use App\\Events\\Paid; class Mail { public function handle(Paid $e) {} } class Inv { public function __invoke(\\App\\Events\\Gone $e) {} } class Skip { public function handle(?Paid $e) {} public function other(Paid $e) {} } class Prim { public function handle(string $e) {} } class Union { public function handle(Paid|Gone $e) {} } class None { public function handle() {} }";
+        let l = listeners(text);
+        assert_eq!(l.len(), 2, "{l:?}");
+        assert_eq!(l[0].target.as_deref(), Some("App\\Listeners\\Mail"));
+        assert_eq!(l[0].related[0], "App\\Events\\Paid");
+        assert_eq!(l[0].attributes[0], "laravel:listener:discovered");
+        assert_eq!(l[1].related[0], "App\\Events\\Gone");
+        // Outside a Listeners namespace the same shape is a job or service.
+        let other = "<?php namespace App\\Jobs; use App\\Events\\Paid; class J { public function handle(Paid $e) {} }";
+        assert!(listeners(other).is_empty());
+    }
+    #[test]
+    fn listeners_need_laravel_and_a_provider() {
+        let plain = "<?php namespace A; class P { protected $listen = [X::class => [Y::class]]; public function boot() { Event::listen(X::class, Y::class); } }";
+        assert!(listeners(plain).is_empty());
+        let text = format!("{EVENTS}protected $listen = [Paid::class => [Mail::class]]; }}");
+        let off = super::super::scanner::scan_laravel(&text, &AtomicBool::new(false), false).unwrap();
+        assert!(!off.symbols.iter().any(|s| s.kind == Kind::Listener));
     }
 }

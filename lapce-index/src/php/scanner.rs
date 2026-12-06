@@ -17,6 +17,15 @@ pub enum Kind {
     /// Static Laravel container binding. Index-only: never completion, search or
     /// the Tantivy store.
     Binding,
+    /// Static Laravel event to listener edge. Index-only, like `Binding`.
+    Listener,
+}
+impl Kind {
+    /// Kinds that exist for the index only: never completion, search or the
+    /// Tantivy store.
+    pub fn index_only(&self) -> bool {
+        matches!(self, Kind::Binding | Kind::Listener)
+    }
 }
 fn is_false(value: &bool) -> bool {
     !*value
@@ -378,6 +387,7 @@ pub fn scan_laravel(
     if laravel {
         super::laravel::enrich(tree.root_node(), source, &mut scanner.out, cancel);
         super::laravel::enrich_bindings(tree.root_node(), source, &mut scanner.out, cancel);
+        super::laravel::enrich_listeners(tree.root_node(), source, &mut scanner.out, cancel);
     }
     super::phpdoc_members::enrich(
         tree.root_node(),

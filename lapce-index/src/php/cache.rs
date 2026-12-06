@@ -153,8 +153,9 @@ fn trim_vendor(symbols: &mut FileSymbols) {
     symbols.symbols.retain(|s| {
         !matches!(
             s.kind,
-            scanner::Kind::Import | scanner::Kind::Attribute | scanner::Kind::Binding
-        ) && !(matches!(
+            scanner::Kind::Import | scanner::Kind::Attribute
+        ) && !s.kind.index_only()
+            && !(matches!(
                 s.kind,
                 scanner::Kind::Method | scanner::Kind::Property | scanner::Kind::Constant
             ) && s.visibility.as_deref() == Some("private"))
@@ -327,7 +328,7 @@ impl Engine {
                 f.symbols
                     .iter()
                     .filter(|s| {
-                        s.kind != scanner::Kind::Binding
+                        !s.kind.index_only()
                             && s.name.to_lowercase().starts_with(&prefix)
                             || s.qualified.to_lowercase().starts_with(&prefix)
                     })
@@ -420,10 +421,8 @@ impl Engine {
                         for symbol in &symbols.symbols {
                             if matches!(
                                 symbol.kind,
-                                scanner::Kind::Import
-                                    | scanner::Kind::Attribute
-                                    | scanner::Kind::Binding
-                            ) {
+                                scanner::Kind::Import | scanner::Kind::Attribute
+                            ) || symbol.kind.index_only() {
                                 continue;
                             }
                             entries.push(IndexEntry {
@@ -616,10 +615,8 @@ mod tests {
             .filter(|symbol| {
                 !matches!(
                     symbol.kind,
-                    scanner::Kind::Import
-                        | scanner::Kind::Attribute
-                        | scanner::Kind::Binding
-                )
+                    scanner::Kind::Import | scanner::Kind::Attribute
+                ) && !symbol.kind.index_only()
             })
             .map(|symbol| {
                 (

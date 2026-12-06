@@ -309,9 +309,9 @@ impl Manager {
                 file.symbols
                     .iter()
                     .filter(|s| {
-                        // Container bindings are index data for navigation and
+                        // Container bindings and listener edges are index data for navigation and
                         // DI, never a completion or symbol-search result.
-                        s.kind != lapce_index::php::scanner::Kind::Binding
+                        !s.kind.index_only()
                             && accept(s)
                             && (subsequence(&s.name, &prefix)
                                 || subsequence(&s.qualified, &prefix))
@@ -841,7 +841,7 @@ mod tests {
         assert!(Arc::ptr_eq(&one.0, &two.0));
     }
     #[test]
-    fn container_bindings_never_reach_completion_or_search() {
+    fn index_only_symbols_never_reach_completion_or_search() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project");
         std::fs::create_dir_all(&root).unwrap();
@@ -876,12 +876,14 @@ mod tests {
                 symbols: vec![
                     symbol("Pay", Kind::Binding, Some("App\\P")),
                     symbol("Pay", Kind::Binding, None),
+                    symbol("Pay", Kind::Listener, Some("App\\P")),
+                    symbol("Pay", Kind::Listener, None),
                     symbol("payNow", Kind::Method, Some("App\\P")),
                 ],
             },
         )]);
         let has_binding = |rows: &[lapce_rpc::proxy::PhpIndexSymbol]| {
-            rows.iter().any(|r| r.kind == "binding")
+            rows.iter().any(|r| r.kind == "binding" || r.kind == "listener")
         };
         // Plain prefix and workspace-symbol style query.
         assert!(!has_binding(&manager.query("Pay", 50).1));
