@@ -12,6 +12,9 @@ pub struct Request {
     /// Enclosing class for `receiver_property`; used only as the RPC
     /// container. `owner` stays None so no local members are merged.
     pub receiver_class: Option<String>,
+    /// Set for `name(...)->`: the proxy resolves the function's declared
+    /// return class. `owner` stays None.
+    pub receiver_function: Option<String>,
     pub allow_nonpublic: bool,
     pub namespace: bool,
     pub variables: Vec<String>,
@@ -84,6 +87,7 @@ pub fn request(
         owner,
         receiver_property: None,
         receiver_class: None,
+        receiver_function: None,
         allow_nonpublic: matches!(receiver, "$this" | "self" | "static" | "parent"),
         namespace: token.contains('\\'),
         variables: vec![],
@@ -134,45 +138,54 @@ pub fn this_property_receiver(prefix: &str) -> Option<String> {
 }
 /// The class `collect(...)` returns.
 pub const COLLECTION_CLASS: &str = "Illuminate\\Support\\Collection";
-/// True when the receiver being completed is exactly one global `collect(...)`
-/// call, as in `collect($rows)->` or `\collect([1, 2])->fi`. Anything else
-/// (`$x->collect()->`, `foo_collect()->`, `collect($a)->map(...)->`, an
-/// unbalanced call) is false, so deeper chains stay unknown. Parentheses inside
-/// quoted strings are skipped. A project function that shadows `collect` in a
-/// namespace is not detected.
-pub fn collect_call_receiver(prefix: &str) -> bool {
+/// The function name when the receiver being completed is exactly one global
+/// call, as in `collect($rows)->`, `\\helper([1, 2])->fi` or `$x = foo()?->`.
+/// Anything else (`$x->foo()->`, `A::foo()->`, `foo_bar` glued names,
+/// `foo($a)->map(...)->`, an unbalanced call, `new`/`function`/keyword heads)
+/// gives None, so deeper chains stay unknown. Parentheses inside quoted strings
+/// are skipped. The name is returned without a leading backslash.
+pub fn single_call_receiver(prefix: &str) -> Option<String> {
     let trim = prefix.trim_end();
     let ident = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '\\');
     let before = trim.trim_end_matches(ident).trim_end();
-    let Some(expr) = before
+    let expr = before
         .strip_suffix("?->")
         .or_else(|| before.strip_suffix("->"))
-        .map(str::trim_end)
-    else {
-        return false;
-    };
+        .map(str::trim_end)?;
     if !expr.ends_with(')') {
-        return false;
+        return None;
     }
     let bytes = expr.as_bytes();
-    // Candidate starts: each `collect(` not glued to an identifier, `->`, `::`.
-    let mut from = 0;
-    while let Some(i) = expr[from..].find("collect") {
-        let start = from + i;
-        from = start + 1;
-        let after = &expr[start + 7..];
-        let open = after.len() - after.trim_start().len();
-        if !after.trim_start().starts_with('(') {
+    for (open, _) in expr.match_indices('(') {
+        let head = expr[..open].trim_end();
+        let name_len = head
+            .chars()
+            .rev()
+            .take_while(|c| c.is_alphanumeric() || matches!(c, '_' | '\\'))
+            .map(char::len_utf8)
+            .sum::<usize>();
+        let name = &head[head.len() - name_len..];
+        let bare = name.trim_start_matches('\\');
+        if bare.is_empty()
+            || bare.starts_with(|c: char| c.is_ascii_digit())
+            || bare.contains("\\\\")
+            || bare.ends_with('\\')
+        {
             continue;
         }
-        let head = expr[..start].trim_end_matches('\\');
-        if head.chars().last().is_some_and(|c| ident(c) || matches!(c, '>' | ':')) {
+        let before_name = head[..head.len() - name_len].trim_end();
+        if before_name
+            .chars()
+            .last()
+            .is_some_and(|c| ident(c) || matches!(c, '>' | ':' | '&'))
+            || ["new", "function", "fn", "return", "echo", "static", "use", "if", "while", "switch", "match", "array", "list", "isset", "unset", "empty", "exit", "die", "print"]
+                .contains(&bare.to_ascii_lowercase().as_str())
+        {
             continue;
         }
-        // Balanced scan from the `(` to its match, which must be the last byte.
         let mut depth = 0usize;
         let mut quote = 0u8;
-        let mut j = start + 7 + open;
+        let mut j = open;
         while j < bytes.len() {
             let b = bytes[j];
             if quote != 0 {
@@ -189,7 +202,7 @@ pub fn collect_call_receiver(prefix: &str) -> bool {
                         depth -= 1;
                         if depth == 0 {
                             if j + 1 == bytes.len() {
-                                return true;
+                                return Some(bare.to_owned());
                             }
                             break;
                         }
@@ -200,7 +213,11 @@ pub fn collect_call_receiver(prefix: &str) -> bool {
             j += 1;
         }
     }
-    false
+    None
+}
+/// True for exactly one global `collect(...)` call.
+pub fn collect_call_receiver(prefix: &str) -> bool {
+    single_call_receiver(prefix).is_some_and(|n| n.eq_ignore_ascii_case("collect"))
 }
 /// Receivers that are not a plain name: `$this->prop->` (resolved by the proxy,
 /// `owner` stays None so no local enclosing-class members merge) and one
@@ -225,9 +242,13 @@ pub fn apply_call_receiver(
         request.receiver_class = Some(class);
         request.receiver_property = Some(property);
         request.allow_nonpublic = false;
-    } else if collect_call_receiver(prefix) {
-        request.owner = Some(COLLECTION_CLASS.to_owned());
+    } else if let Some(function) = single_call_receiver(prefix) {
         request.allow_nonpublic = false;
+        if function.eq_ignore_ascii_case("collect") {
+            request.owner = Some(COLLECTION_CLASS.to_owned());
+        } else {
+            request.receiver_function = Some(function);
+        }
     }
 }
 pub fn immediate(prefix: &str) -> bool {
@@ -308,7 +329,7 @@ pub fn candidates(
     let locals = request
         .unsaved
         .iter()
-        .filter(|_| request.receiver_property.is_none())
+        .filter(|_| request.receiver_property.is_none() && request.receiver_function.is_none())
         .filter(|local| !symbols_alias_qualified(&symbols, &local.qualified))
         .cloned()
         .collect::<Vec<_>>();
@@ -353,7 +374,7 @@ pub fn candidates(
                 Some(CursorContext::InstanceMember | CursorContext::StaticMember)
             );
             if member {
-                if (request.owner.is_none() && request.receiver_property.is_none()) || s.container.is_none() {
+                if (request.owner.is_none() && request.receiver_property.is_none() && request.receiver_function.is_none()) || s.container.is_none() {
                     return None;
                 }
                 if !matches!(s.kind.as_str(), "method" | "property" | "constant") {
@@ -758,6 +779,41 @@ mod property_receiver_tests {
         // Only the server's Collection member. The editor merges local members
         // for `owner` (now Collection), not for the enclosing class.
         assert_eq!(labels, ["filter"]);
+    }
+    #[test]
+    fn single_call_names() {
+        for (prefix, want) in [
+            ("helper($a)->", "helper"),
+            ("\\App\\helper(1)?->fi", "App\\helper"),
+            ("$x = tap(new Foo(1, 'a)'))->", "tap"),
+            ("foo(bar($a)->", "bar"),
+            ("collect([1])->", "collect"),
+        ] {
+            assert_eq!(single_call_receiver(prefix).as_deref(), Some(want), "{prefix}");
+        }
+        for prefix in [
+            "$x->helper()->",
+            "A::helper()->",
+            "helper($a)->map(fn($v) => $v)->",
+            "new Foo()->",
+            "(new Foo())->",
+            "helper()",
+            "helper($a",
+            "$this->repo()->",
+            "return ($a)->",
+        ] {
+            assert_eq!(single_call_receiver(prefix), None, "{prefix}");
+        }
+    }
+    #[test]
+    fn function_receiver_sets_only_receiver_function() {
+        let mut request = request("helper()->", Some(CursorContext::InstanceMember), Some("App\\C".into()));
+        apply_call_receiver(&mut request, "helper()->", "", None);
+        assert!(request.owner.is_none() && request.receiver_property.is_none());
+        assert_eq!(request.receiver_function.as_deref(), Some("helper"));
+        let server = super::tests::symbol("go", "method", Some("App\\Out"), false);
+        let labels = candidates(&request, vec![server]).into_iter().map(|i| i.label).collect::<Vec<_>>();
+        assert_eq!(labels, ["go"]);
     }
     #[test]
     fn plain_receivers_are_untouched_by_call_shapes() {

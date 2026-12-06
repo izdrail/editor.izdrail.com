@@ -1951,6 +1951,8 @@ impl EditorData {
                         container: Some(owner),
                         receiver_property: None,
                         resolve_concrete: false,
+                        receiver_function: None,
+                        receiver_namespace: String::new(),
                         static_only: Some(true),
                         allow_nonpublic: false,
                         limit: 1000,
@@ -4703,6 +4705,8 @@ impl EditorData {
         let (kinds, static_only) = crate::php_completion::query_filters(&request);
         let container = request.owner.clone().or_else(|| request.receiver_class.clone());
         let receiver_property = request.receiver_property.clone();
+        let receiver_function = request.receiver_function.clone();
+        let receiver_namespace = request.current_namespace.clone();
         let allow_nonpublic = request.allow_nonpublic;
         let scoped = crate::php_completion::class_position(&request);
         let preferred_namespace = (scoped && !request.current_namespace.is_empty()).then(|| request.current_namespace.clone());
@@ -4766,6 +4770,8 @@ impl EditorData {
                     container,
                     receiver_property,
                     resolve_concrete: false,
+                    receiver_function,
+                    receiver_namespace,
                     static_only,
                     allow_nonpublic,
                     limit: 1000,
@@ -7094,6 +7100,8 @@ impl EditorData {
                                 container: Some(owner),
                                 receiver_property: index_property.clone(),
                                 resolve_concrete: true,
+                                receiver_function: None,
+                                receiver_namespace: String::new(),
                                 static_only: None,
                                 allow_nonpublic: index_property.is_none(),
                                 limit: 1000,

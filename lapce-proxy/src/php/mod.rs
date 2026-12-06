@@ -313,6 +313,57 @@ impl Manager {
         };
         Some(PropertyOwner { declared, resolved })
     }
+    /// Declared single-class return type of the global function `name`, looked
+    /// up as `namespace\name` first, then `name` (PHP's fallback). Case-
+    /// insensitive. None when the function is unknown, untyped, or its
+    /// candidates disagree.
+    pub fn function_return(&self, name: &str, namespace: &str) -> Option<String> {
+        use lapce_index::php::{return_types::RETURN_ATTRIBUTE, scanner::Kind};
+        let name = name.trim_start_matches('\\');
+        let state = self.0.snapshot.lock().unwrap();
+        let wanted = |q: &str| -> Option<Option<String>> {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut any = false;
+            for s in state.files.values().flat_map(|f| f.symbols.iter()) {
+                if s.kind == Kind::Function && s.qualified.eq_ignore_ascii_case(q) {
+                    any = true;
+                    if let Some(c) = s.attributes.iter().find_map(|a| a.strip_prefix(RETURN_ATTRIBUTE)) {
+                        seen.insert(c.to_owned());
+                    } else {
+                        seen.insert(String::new());
+                    }
+                }
+            }
+            any.then(|| (seen.len() == 1).then(|| seen.into_iter().next()).flatten().filter(|c| !c.is_empty()))
+        };
+        if !name.contains('\\') && !namespace.is_empty() {
+            let q = format!("{}\\{name}", namespace.trim_matches('\\'));
+            // A function found in the namespace decides, typed or not.
+            if let Some(found) = wanted(&q) {
+                return found;
+            }
+        }
+        wanted(name).flatten()
+    }
+    /// `name(...)->` completion: members of the function's declared return
+    /// class, or the normal state and no members when it is unresolved.
+    #[allow(clippy::too_many_arguments)]
+    pub fn completion_query_function(
+        &self,
+        function: &str,
+        namespace: &str,
+        token: &str,
+        kinds: &[String],
+        static_only: Option<bool>,
+        limit: usize,
+    ) -> (String, Vec<lapce_rpc::proxy::PhpIndexSymbol>) {
+        match self.function_return(function, namespace) {
+            Some(class) => {
+                self.completion_query_scoped(None, &[], token, kinds, Some(&class), static_only, false, limit)
+            }
+            None => (self.0.snapshot.lock().unwrap().state.clone(), vec![]),
+        }
+    }
     /// `$this->property->` completion: members of the property's declared
     /// type. An unresolvable property gives the normal index state and an
     /// empty list, never the enclosing class's members.
@@ -1096,6 +1147,34 @@ mod tests {
         );
         assert_eq!(concrete.len(), 1);
         assert!(concrete[0].attributes.iter().all(|a| !a.starts_with(VIA_BINDING)));
+        // Function return types: namespaced first, global fallback, ambiguity gives None.
+        let f = |q: &str, ret: Option<&str>| {
+            let mut s = sym(q, q.rsplit('\\').next().unwrap(), Kind::Function, None, &[]);
+            if let Some(r) = ret {
+                s.attributes.push(format!("php:return:{r}"));
+            }
+            s
+        };
+        let fs = vec![
+            f("helper", Some("App\\Mailer")),
+            f("App\\helper", None),
+            f("untyped", None),
+            f("twice", Some("App\\A")),
+            f("Other\\twice", Some("App\\B")),
+        ];
+        manager.0.snapshot.lock().unwrap().files.insert(root.join("F.php"), FileSymbols { malformed: false, symbols: fs });
+        assert_eq!(manager.function_return("helper", ""), Some("App\\Mailer".into()));
+        assert_eq!(manager.function_return("\\HELPER", "Z"), Some("App\\Mailer".into()));
+        // A namespaced function without a return type decides: no fallback.
+        assert_eq!(manager.function_return("helper", "App"), None);
+        assert_eq!(manager.function_return("untyped", "App"), None);
+        assert_eq!(manager.function_return("missing", "App"), None);
+        assert_eq!(manager.function_return("twice", ""), Some("App\\A".into()));
+        let (state, symbols) = manager.completion_query_function("helper", "", "", &["method".into()], None, 100);
+        assert!(state.starts_with("ready:"), "{state}");
+        assert_eq!(symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["send"]);
+        let (state, symbols) = manager.completion_query_function("nope", "", "", &["method".into()], None, 100);
+        assert!(state.starts_with("ready:") && symbols.is_empty());
         // Collection receiver with no vendor/ indexed: normal ready state, empty list.
         let (state, symbols) = manager.completion_query_scoped(
             None, &[], "", &["method".into()], Some("Illuminate\\Support\\Collection"), None, false, 100,
