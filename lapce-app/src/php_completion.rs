@@ -202,6 +202,34 @@ pub fn collect_call_receiver(prefix: &str) -> bool {
     }
     false
 }
+/// Receivers that are not a plain name: `$this->prop->` (resolved by the proxy,
+/// `owner` stays None so no local enclosing-class members merge) and one
+/// `collect(...)->` call (`owner` is the Collection class, so the editor's
+/// local-member merge looks for members of that class only). `receiver` is the
+/// plain receiver already parsed, empty for any call or chain. Runs after
+/// `owner` was set from `receiver`, and only touches a request whose owner is
+/// still None.
+pub fn apply_call_receiver(
+    request: &mut Request,
+    prefix: &str,
+    receiver: &str,
+    this_property: Option<(String, String)>,
+) {
+    if !receiver.is_empty()
+        || request.owner.is_some()
+        || !matches!(request.context, Some(CursorContext::InstanceMember))
+    {
+        return;
+    }
+    if let Some((property, class)) = this_property {
+        request.receiver_class = Some(class);
+        request.receiver_property = Some(property);
+        request.allow_nonpublic = false;
+    } else if collect_call_receiver(prefix) {
+        request.owner = Some(COLLECTION_CLASS.to_owned());
+        request.allow_nonpublic = false;
+    }
+}
 pub fn immediate(prefix: &str) -> bool {
     let t = prefix.trim_end();
     t.ends_with('$')
@@ -714,6 +742,37 @@ pub fn query_filters(request: &Request) -> (Vec<String>, Option<bool>) {
 #[cfg(test)]
 mod property_receiver_tests {
     use super::*;
+    #[test]
+    fn collect_receiver_owns_only_the_collection_class() {
+        let mut request = request("collect($x)->", Some(CursorContext::InstanceMember), Some("App\\C".into()));
+        assert!(request.owner.is_none(), "chain is unknown before the shape runs");
+        apply_call_receiver(&mut request, "collect($x)->", "", this_property_receiver("collect($x)->").zip(Some("App\\C".into())));
+        assert_eq!(request.owner.as_deref(), Some(COLLECTION_CLASS));
+        assert!(request.receiver_property.is_none() && request.receiver_class.is_none());
+        assert!(!request.allow_nonpublic);
+        let server = super::tests::symbol("filter", "method", Some(COLLECTION_CLASS), false);
+        let labels = candidates(&request, vec![server])
+            .into_iter()
+            .map(|i| i.label)
+            .collect::<Vec<_>>();
+        // Only the server's Collection member. The editor merges local members
+        // for `owner` (now Collection), not for the enclosing class.
+        assert_eq!(labels, ["filter"]);
+    }
+    #[test]
+    fn plain_receivers_are_untouched_by_call_shapes() {
+        let mut request = request("$this->", Some(CursorContext::InstanceMember), Some("App\\C".into()));
+        apply_call_receiver(&mut request, "$this->", "$this", None);
+        assert_eq!(request.owner.as_deref(), Some("App\\C"));
+        let mut request = request_for_this_property();
+        apply_call_receiver(&mut request, "$this->repo->", "", Some(("repo".into(), "App\\C".into())));
+        assert!(request.owner.is_none());
+        assert_eq!(request.receiver_class.as_deref(), Some("App\\C"));
+        assert_eq!(request.receiver_property.as_deref(), Some("repo"));
+    }
+    fn request_for_this_property() -> Request {
+        request("$this->repo->", Some(CursorContext::InstanceMember), Some("App\\C".into()))
+    }
     #[test]
     fn collect_call_shapes() {
         for prefix in [

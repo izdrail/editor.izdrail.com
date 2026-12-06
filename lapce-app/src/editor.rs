@@ -4250,8 +4250,6 @@ impl EditorData {
                 request.import_context = request.source.as_deref().map(lapce_php::import::ImportContext::parse);
             }
             let receiver = crate::php_completion::receiver(&prefix);
-            let collect_receiver = receiver.is_empty()
-                && crate::php_completion::collect_call_receiver(&prefix);
             let property_receiver = crate::php_completion::this_property_receiver(&prefix)
                 .zip(scope.class.clone());
             if matches!(
@@ -4300,22 +4298,12 @@ impl EditorData {
                     _ => None,
                 };
             }
-            if collect_receiver
-                && request.owner.is_none()
-                && matches!(request.context, Some(lapce_php::CursorContext::InstanceMember))
-            {
-                request.owner = Some(crate::php_completion::COLLECTION_CLASS.to_owned());
-            }
-            if receiver.is_empty()
-                && matches!(request.context, Some(lapce_php::CursorContext::InstanceMember))
-            {
-                if let Some((property, class)) = property_receiver {
-                    request.owner = None;
-                    request.receiver_class = Some(class);
-                    request.receiver_property = Some(property);
-                    request.allow_nonpublic = false;
-                }
-            }
+            crate::php_completion::apply_call_receiver(
+                &mut request,
+                &prefix,
+                receiver,
+                property_receiver,
+            );
             request.variables = scope.variables;
             request.unsaved = doc.syntax.with_untracked(|s| {
                 s.current_php_context()
