@@ -123,6 +123,7 @@ pub fn resolve_inherited_roles(
     }
     let mut gained = 0;
     for file in files.values_mut() {
+        let mut new_models: Vec<String> = Vec::new();
         for sym in file.symbols.iter_mut().filter(|s| s.kind == Kind::Class) {
             if has_role(&*sym) || sym.related.is_empty() {
                 continue;
@@ -151,12 +152,162 @@ pub fn resolve_inherited_roles(
                 }
             }
             if let Some(attr) = found {
+                if attr == "laravel:eloquent-model" {
+                    new_models.push(sym.qualified.clone());
+                }
                 sym.attributes.push(attr);
                 gained += 1;
             }
         }
+        promote_model_members(&mut file.symbols, &new_models);
     }
     gained
+}
+/// For classes that just gained the Eloquent role transitively, turn the
+/// candidate tags `enrich` left on their methods into what a direct model
+/// gets: local-scope aliases and `laravel:relation:*` tags. Same rules as the
+/// per-file path: private methods get no alias, and an alias never shadows a
+/// member of the same name.
+fn promote_model_members(symbols: &mut Vec<Symbol>, models: &[String]) {
+    if models.is_empty() {
+        return;
+    }
+    let mut aliases: Vec<Symbol> = Vec::new();
+    for i in 0..symbols.len() {
+        let sym = &symbols[i];
+        if sym.kind != Kind::Method
+            || !sym.container.as_ref().is_some_and(|c| models.contains(c))
+        {
+            continue;
+        }
+        let relation = sym
+            .attributes
+            .iter()
+            .find_map(|a| a.strip_prefix(CAND_RELATION))
+            .map(str::to_owned);
+        let is_scope = sym.attributes.iter().any(|a| a == CAND_SCOPE);
+        if let Some(relation) = relation {
+            let tag = format!("laravel:relation:{relation}");
+            if !symbols[i].attributes.contains(&tag) {
+                symbols[i].attributes.push(tag);
+            }
+        }
+        if !is_scope {
+            continue;
+        }
+        let original = symbols[i].clone();
+        let callable = legacy_scope_name(&original.name)
+            .unwrap_or_else(|| original.name.clone());
+        if original.visibility.as_deref() == Some("private")
+            || aliases.len() >= 4096
+            || symbols.iter().chain(aliases.iter()).any(|other| {
+                other.container == original.container
+                    && other.name == callable
+                    && other.name != original.name
+            })
+        {
+            continue;
+        }
+        let container = original.container.clone().unwrap_or_default();
+        let mut alias = original.clone();
+        alias.name = callable.clone();
+        alias.qualified = format!("{container}::{callable}");
+        alias.target = Some(original.qualified.clone());
+        alias.visibility = Some("public".into());
+        alias.is_static = true;
+        alias.attributes.push("laravel:local-scope".into());
+        aliases.push(alias);
+    }
+    symbols.extend(aliases);
+}
+const RELATIONS: &[&str] = &[
+    "hasOne",
+    "hasMany",
+    "belongsTo",
+    "belongsToMany",
+    "hasOneThrough",
+    "hasManyThrough",
+    "morphOne",
+    "morphMany",
+    "morphTo",
+    "morphToMany",
+    "morphedByMany",
+];
+/// The relation a method returns when its first `return` directly calls one
+/// on `$this` (`return $this->hasMany(...)`).
+fn relation_call<'a>(method: Node, s: &'a str) -> Option<&'a str> {
+    let body = method.child_by_field_name("body")?;
+    let mut c = body.walk();
+    let ret = body
+        .named_children(&mut c)
+        .find(|n| n.kind() == "return_statement")?;
+    let mut c = ret.walk();
+    let call = ret
+        .named_children(&mut c)
+        .find(|n| n.kind() == "member_call_expression")?;
+    if call.child_by_field_name("object").map(|o| source(o, s)) != Some("$this") {
+        return None;
+    }
+    call.child_by_field_name("name")
+        .map(|n| source(n, s))
+        .filter(|name| RELATIONS.contains(name))
+}
+/// Callable name of a legacy `scopeFoo` method (`foo`).
+fn legacy_scope_name(method_name: &str) -> Option<String> {
+    let rest = method_name
+        .strip_prefix("scope")
+        .filter(|n| n.starts_with(char::is_uppercase))?;
+    let mut chars = rest.chars();
+    let first = chars.next()?;
+    Some(first.to_lowercase().collect::<String>() + chars.as_str())
+}
+const CAND_SCOPE: &str = "laravel:cand:scope";
+const CAND_RELATION: &str = "laravel:cand:relation:";
+/// Static facts about the methods of a class that has no direct Laravel role
+/// but has parents. The project-level pass cannot read source, so these are
+/// the only way a class that later gains the Eloquent role transitively can
+/// get scope aliases and relation tags. Only methods with the evidence are
+/// tagged; the tags are inert until [`resolve_inherited_roles`] promotes them.
+fn tag_candidates(
+    class_node: Node,
+    s: &str,
+    out: &mut FileSymbols,
+    class: &Symbol,
+) {
+    let Some(body) = class_node.child_by_field_name("body") else {
+        return;
+    };
+    let mut c = body.walk();
+    for method in body
+        .named_children(&mut c)
+        .filter(|m| m.kind() == "method_declaration")
+    {
+        let Some(method_name) = class_name(method, s) else {
+            continue;
+        };
+        let is_scope = legacy_scope_name(method_name).is_some()
+            || scope_attribute(method, s, &class.namespace, &out.symbols);
+        let relation = relation_call(method, s);
+        if !is_scope && relation.is_none() {
+            continue;
+        }
+        let Some(symbol) = out.symbols.iter_mut().find(|sym| {
+            sym.kind == Kind::Method
+                && sym.container.as_deref() == Some(&class.qualified)
+                && sym.name == method_name
+        }) else {
+            continue;
+        };
+        if is_scope && !symbol.attributes.iter().any(|a| a == CAND_SCOPE) {
+            symbol.attributes.push(CAND_SCOPE.into());
+        }
+        if let Some(relation) = relation {
+            let tag = format!("{CAND_RELATION}{relation}");
+            if !symbol.attributes.contains(&tag) {
+                symbol.attributes.push(tag);
+            }
+        }
+    }
 }
 fn scope_attribute(
     method: Node,
@@ -208,6 +359,9 @@ pub fn enrich(root: Node, s: &str, out: &mut FileSymbols, cancel: &AtomicBool) {
             };
             let class = out.symbols[index].clone();
             let Some(kind) = role(&class) else {
+                if !class.related.is_empty() {
+                    tag_candidates(n, s, out, &class);
+                }
                 continue;
             };
             out.symbols[index]
@@ -235,29 +389,15 @@ pub fn enrich(root: Node, s: &str, out: &mut FileSymbols, cancel: &AtomicBool) {
                         continue;
                     };
                     if kind == "eloquent-model" {
-                        let legacy = method_name
-                            .strip_prefix("scope")
-                            .filter(|n| n.starts_with(char::is_uppercase));
                         let attribute_scope = scope_attribute(
                             method,
                             s,
                             &class.namespace,
                             &out.symbols,
                         );
-                        let callable = legacy
-                            .map(|n| {
-                                let mut chars = n.chars();
-                                chars
-                                    .next()
-                                    .map(|first| {
-                                        first.to_lowercase().collect::<String>()
-                                            + chars.as_str()
-                                    })
-                                    .unwrap_or_default()
-                            })
-                            .or_else(|| {
-                                attribute_scope.then(|| method_name.to_owned())
-                            });
+                        let callable = legacy_scope_name(method_name).or_else(|| {
+                            attribute_scope.then(|| method_name.to_owned())
+                        });
                         if let Some(callable) = callable {
                             if original.visibility.as_deref() != Some("private")
                                 && aliases.len() < 4096
@@ -280,54 +420,15 @@ pub fn enrich(root: Node, s: &str, out: &mut FileSymbols, cancel: &AtomicBool) {
                         }
                         // Actual relationship methods already exist as native members.
                         // Add a role only when a return directly calls a known relation.
-                        if let Some(body) = method.child_by_field_name("body") {
-                            let mut c = body.walk();
-                            if let Some(ret) = body
-                                .named_children(&mut c)
-                                .find(|n| n.kind() == "return_statement")
+                        if let Some(relation) = relation_call(method, s) {
+                            if let Some(symbol) = out
+                                .symbols
+                                .iter_mut()
+                                .find(|sym| sym.qualified == original.qualified)
                             {
-                                let mut c = ret.walk();
-                                if let Some(call) = ret
-                                    .named_children(&mut c)
-                                    .find(|n| n.kind() == "member_call_expression")
-                                {
-                                    if call
-                                        .child_by_field_name("object")
-                                        .is_some_and(|o| source(o, s) == "$this")
-                                    {
-                                        if let Some(relation) = call
-                                            .child_by_field_name("name")
-                                            .map(|n| source(n, s))
-                                            .filter(|name| {
-                                                matches!(
-                                                    *name,
-                                                    "hasOne"
-                                                        | "hasMany"
-                                                        | "belongsTo"
-                                                        | "belongsToMany"
-                                                        | "hasOneThrough"
-                                                        | "hasManyThrough"
-                                                        | "morphOne"
-                                                        | "morphMany"
-                                                        | "morphTo"
-                                                        | "morphToMany"
-                                                        | "morphedByMany"
-                                                )
-                                            })
-                                        {
-                                            if let Some(symbol) =
-                                                out.symbols.iter_mut().find(|sym| {
-                                                    sym.qualified
-                                                        == original.qualified
-                                                })
-                                            {
-                                                symbol.attributes.push(format!(
-                                                    "laravel:relation:{relation}"
-                                                ));
-                                            }
-                                        }
-                                    }
-                                }
+                                symbol
+                                    .attributes
+                                    .push(format!("laravel:relation:{relation}"));
                             }
                         }
                     }
@@ -990,6 +1091,77 @@ mod tests {
                 .iter()
                 .any(|s| s.name == "active" && s.is_static)
         );
+    }
+    fn scan_files(
+        texts: &[(&str, &str)],
+    ) -> std::collections::BTreeMap<std::path::PathBuf, FileSymbols> {
+        texts
+            .iter()
+            .map(|(path, text)| {
+                let r = super::super::scanner::scan_laravel(
+                    text,
+                    &AtomicBool::new(false),
+                    true,
+                )
+                .unwrap();
+                (std::path::PathBuf::from(path), r)
+            })
+            .collect()
+    }
+    const BASE_MODEL: &str = "<?php namespace App; use Illuminate\\Database\\Eloquent\\Model; class Base extends Model {}";
+    const KID: &str = "<?php namespace App; class Kid extends Base { public function scopePaid($q){} #[\\Illuminate\\Database\\Eloquent\\Attributes\\Scope] protected function recent($q){} public function user(){return $this->belongsTo(User::class);} private function scopeHidden($q){} public function plain(){return 1;} }";
+    fn all<'a>(
+        m: &'a std::collections::BTreeMap<std::path::PathBuf, FileSymbols>,
+    ) -> impl Iterator<Item = &'a Symbol> {
+        m.values().flat_map(|f| f.symbols.iter())
+    }
+    #[test]
+    fn transitive_model_gets_scope_aliases_and_relation_tags() {
+        let mut m = scan_files(&[("a.php", BASE_MODEL), ("b.php", KID)]);
+        // Before the project pass nothing is promoted, only inert candidates.
+        assert!(!all(&m).any(|s| s.attributes.iter().any(|a| a == "laravel:local-scope")));
+        assert_eq!(resolve_inherited_roles(&mut m), 1);
+        assert!(has(&m, "App\\Kid", "laravel:eloquent-model"));
+        for name in ["paid", "recent"] {
+            let s = all(&m)
+                .find(|s| s.name == name && s.is_static && s.container.as_deref() == Some("App\\Kid"))
+                .unwrap_or_else(|| panic!("alias {name}"));
+            assert!(s.target.is_some());
+            assert_eq!(s.visibility.as_deref(), Some("public"));
+            assert!(s.attributes.iter().any(|a| a == "laravel:local-scope"));
+        }
+        assert!(!all(&m).any(|s| s.name == "hidden"), "private scope gets no alias");
+        assert!(!all(&m).any(|s| s.name == "plain" && s.attributes.iter().any(|a| a.starts_with("laravel:"))));
+        assert!(all(&m).any(|s| s.name == "user"
+            && s.attributes.iter().any(|a| a == "laravel:relation:belongsTo")));
+        // Second run: nothing more is added.
+        let before = all(&m).count();
+        assert_eq!(resolve_inherited_roles(&mut m), 0);
+        assert_eq!(all(&m).count(), before);
+    }
+    #[test]
+    fn transitive_subclass_of_a_non_model_role_gets_no_scopes() {
+        let provider = "<?php namespace App; use Illuminate\\Support\\ServiceProvider; class P extends ServiceProvider {}";
+        let kid = "<?php namespace App; class K extends P { public function scopePaid($q){} public function a(){return $this->hasMany(X::class);} }";
+        let mut m = scan_files(&[("a.php", provider), ("b.php", kid)]);
+        assert_eq!(resolve_inherited_roles(&mut m), 1);
+        assert!(has(&m, "App\\K", "laravel:service-provider"));
+        assert!(!all(&m).any(|s| s.attributes.iter().any(|a| a == "laravel:local-scope" || a.starts_with("laravel:relation:"))));
+    }
+    #[test]
+    fn transitive_scope_does_not_shadow_a_real_member() {
+        let kid = "<?php namespace App; class Kid extends Base { public function paid(){} public function scopePaid($q){} }";
+        let mut m = scan_files(&[("a.php", BASE_MODEL), ("b.php", kid)]);
+        resolve_inherited_roles(&mut m);
+        let paid: Vec<_> = all(&m).filter(|s| s.name == "paid").collect();
+        assert_eq!(paid.len(), 1, "the real method wins, no alias");
+        assert!(paid[0].target.is_none());
+    }
+    #[test]
+    fn no_candidate_tags_without_a_parent() {
+        let text = "<?php namespace App; class Solo { public function scopePaid($q){} public function a(){return $this->hasMany(X::class);} }";
+        let m = scan_files(&[("a.php", text)]);
+        assert!(!all(&m).any(|s| s.attributes.iter().any(|a| a.starts_with("laravel:cand:"))));
     }
     #[test]
     fn model_scopes_aliases_and_role() {
