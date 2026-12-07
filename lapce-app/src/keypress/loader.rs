@@ -190,7 +190,7 @@ mod robustness_tests {
 
     #[test]
     fn keymap_with_unrecognized_press_is_dropped_whole() {
-        let s = "[[keymaps]]\nkey = \"g notakey\"\ncommand = \"x\"\n\n[[keymaps]]\nkey = \"ctrl+w\"\ncommand = \"y\"\n";
+        let s = "[[keymaps]]\nkey = \"g [nosuchkey]\"\ncommand = \"x\"\n\n[[keymaps]]\nkey = \"ctrl+w\"\ncommand = \"y\"\n";
         let mut l = KeyMapLoader::new();
         l.load_from_str(s, true).unwrap();
         let (_, c) = l.finalize();

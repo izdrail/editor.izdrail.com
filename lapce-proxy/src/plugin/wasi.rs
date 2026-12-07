@@ -542,9 +542,10 @@ pub fn start_volt(
             };
             let handle_rpc = match instance
                 .get_func(&mut store, "handle_rpc")
-                .ok_or_else(|| anyhow!("plugin does not export handle_rpc"))
-                .and_then(|f| f.typed::<(), ()>(&mut store))
-            {
+                .ok_or_else(|| "plugin does not export handle_rpc".to_string())
+                .and_then(|f| {
+                    f.typed::<(), ()>(&mut store).map_err(|e| e.to_string())
+                }) {
                 Ok(f) => f,
                 Err(err) => {
                     tracing::error!("plugin has no usable handle_rpc: {err:?}");

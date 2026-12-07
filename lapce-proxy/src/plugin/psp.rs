@@ -591,16 +591,19 @@ pub fn handle_plugin_server_message(
         Ok(value @ JsonRpc::Success(_)) => {
             let (Some(id), Some(result)) = (value.get_id(), value.get_result())
             else {
-                tracing::warn!("[{from}] success response without id or result ignored");
+                tracing::warn!(
+                    "[{from}] success response without id or result ignored"
+                );
                 return None;
             };
             server_rpc.handle_server_response(id, Ok(result.clone()));
             None
         }
         Ok(value @ JsonRpc::Error(_)) => {
-            let (Some(id), Some(error)) = (value.get_id(), value.get_error())
-            else {
-                tracing::warn!("[{from}] error response without id or error ignored");
+            let (Some(id), Some(error)) = (value.get_id(), value.get_error()) else {
+                tracing::warn!(
+                    "[{from}] error response without id or error ignored"
+                );
                 return None;
             };
             server_rpc.handle_server_response(
@@ -1075,10 +1078,8 @@ impl PluginHostHandler {
                         tracing::error!("{:?}", err);
                         // Answer the plugin's pending startLspServer request
                         // so it does not wait forever on a failed init.
-                        failed.send_err(
-                            -32603,
-                            format!("failed to start lsp: {err}"),
-                        );
+                        failed
+                            .send_err(-32603, format!("failed to start lsp: {err}"));
                     }
                 });
             }
@@ -1548,8 +1549,14 @@ mod host_response_tests {
 
     #[test]
     fn deprecation_warning_is_once_per_plugin() {
-        let a = VoltID { author: "a".into(), name: "dep-test-1".into() };
-        let b = VoltID { author: "a".into(), name: "dep-test-2".into() };
+        let a = VoltID {
+            author: "a".into(),
+            name: "dep-test-1".into(),
+        };
+        let b = VoltID {
+            author: "a".into(),
+            name: "dep-test-2".into(),
+        };
         assert!(first_deprecation_warning(&a));
         assert!(!first_deprecation_warning(&a));
         assert!(first_deprecation_warning(&b));
@@ -1558,6 +1565,9 @@ mod host_response_tests {
     #[test]
     fn request_without_params_has_none_params() {
         let rpc = JsonRpc::request(Id::Num(3), "m");
-        assert_eq!(rpc.get_params().unwrap_or(Params::None(())), Params::None(()));
+        assert_eq!(
+            rpc.get_params().unwrap_or(Params::None(())),
+            Params::None(())
+        );
     }
 }
