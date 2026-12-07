@@ -90,7 +90,9 @@ pub fn resolve_inherited_roles(
         matches!(k, Kind::Class | Kind::Interface | Kind::Trait | Kind::Enum)
     };
     let has_role = |s: &Symbol| {
-        s.attributes.iter().any(|a| ROLE_ATTRIBUTES.contains(&a.as_str()))
+        s.attributes
+            .iter()
+            .any(|a| ROLE_ATTRIBUTES.contains(&a.as_str()))
     };
     // Roles are taken only from `laravel:*` attributes, which per-file
     // `enrich` sets only with Composer evidence of Laravel. A project that
@@ -124,6 +126,7 @@ pub fn resolve_inherited_roles(
     let mut gained = 0;
     for file in files.values_mut() {
         let mut new_models: Vec<String> = Vec::new();
+        let mut new_facades: Vec<String> = Vec::new();
         for sym in file.symbols.iter_mut().filter(|s| s.kind == Kind::Class) {
             if has_role(&*sym) || sym.related.is_empty() {
                 continue;
@@ -154,14 +157,77 @@ pub fn resolve_inherited_roles(
             if let Some(attr) = found {
                 if attr == "laravel:eloquent-model" {
                     new_models.push(sym.qualified.clone());
+                } else if attr == "laravel:facade" {
+                    new_facades.push(sym.qualified.clone());
                 }
                 sym.attributes.push(attr);
                 gained += 1;
             }
         }
         promote_model_members(&mut file.symbols, &new_models);
+        promote_facade_methods(&mut file.symbols, &new_facades);
     }
     gained
+}
+/// For classes that just gained the facade role transitively, give their
+/// `@method static` members the same shape a direct facade gets. The generic
+/// docblock pass already added such a member as `phpdoc:member`; it is
+/// upgraded in place to `laravel:facade-phpdoc` (target = the class). A real
+/// member of the same name wins and is left alone. A candidate with no member
+/// at all gets a new symbol.
+fn promote_facade_methods(symbols: &mut Vec<Symbol>, facades: &[String]) {
+    if facades.is_empty() {
+        return;
+    }
+    let mut upgrade: Vec<usize> = Vec::new();
+    let mut added: Vec<Symbol> = Vec::new();
+    for class in symbols
+        .iter()
+        .filter(|s| s.kind == Kind::Class && facades.contains(&s.qualified))
+    {
+        for (name, [byte, end, line, column]) in
+            class.attributes.iter().filter_map(|a| parse_cand_method(a))
+        {
+            let same = |sym: &Symbol| {
+                sym.kind == Kind::Method
+                    && sym.container.as_deref() == Some(&class.qualified)
+                    && sym.name.eq_ignore_ascii_case(name)
+            };
+            if let Some(i) = symbols.iter().position(|sym| same(sym)) {
+                let sym = &symbols[i];
+                if sym.is_static
+                    && sym.attributes.iter().any(|a| a == "phpdoc:member")
+                    && !upgrade.contains(&i)
+                {
+                    upgrade.push(i);
+                }
+                continue;
+            }
+            if added.len() >= 4096 || added.iter().any(|sym| same(sym)) {
+                continue;
+            }
+            let mut symbol = class.clone();
+            symbol.kind = Kind::Method;
+            symbol.name = name.into();
+            symbol.qualified = format!("{}::{name}", class.qualified);
+            symbol.container = Some(class.qualified.clone());
+            symbol.is_static = true;
+            symbol.visibility = Some("public".into());
+            symbol.attributes = vec!["laravel:facade-phpdoc".into()];
+            symbol.byte = byte;
+            symbol.end = end;
+            symbol.line = line;
+            symbol.column = column;
+            symbol.target = Some(class.qualified.clone());
+            added.push(symbol);
+        }
+    }
+    for i in upgrade {
+        let class = symbols[i].container.clone();
+        symbols[i].attributes = vec!["laravel:facade-phpdoc".into()];
+        symbols[i].target = class;
+    }
+    symbols.extend(added);
 }
 /// For classes that just gained the Eloquent role transitively, turn the
 /// candidate tags `enrich` left on their methods into what a direct model
@@ -261,6 +327,74 @@ fn legacy_scope_name(method_name: &str) -> Option<String> {
     let first = chars.next()?;
     Some(first.to_lowercase().collect::<String>() + chars.as_str())
 }
+/// Names of the `@method static name(...)` lines in a doc comment.
+fn facade_method_names(body: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    for line in body.lines() {
+        let line = line
+            .trim()
+            .trim_start_matches('/')
+            .trim_start_matches('*')
+            .trim();
+        let Some(rest) = line.strip_prefix("@method ") else {
+            continue;
+        };
+        let Some(rest) = rest.strip_prefix("static ") else {
+            continue;
+        };
+        let Some((head, _)) = rest.split_once('(') else {
+            continue;
+        };
+        let Some(name) = head.split_whitespace().last().filter(|name| {
+            !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        }) else {
+            continue;
+        };
+        names.push(name);
+    }
+    names
+}
+const CAND_METHOD: &str = "laravel:cand:method:";
+/// Most `@method` candidates recorded for one class.
+const MAX_CAND_METHODS: usize = 256;
+/// Record `@method static` docs of a role-less class that has parents, with
+/// the comment's location, so the project pass can build the same symbols a
+/// direct facade gets if the class turns out to be a facade transitively.
+fn tag_facade_candidates(
+    class_node: Node,
+    s: &str,
+    out: &mut FileSymbols,
+    index: usize,
+) {
+    let Some((comment, body)) = doc(class_node, s) else {
+        return;
+    };
+    let tags: Vec<String> = facade_method_names(body)
+        .into_iter()
+        .take(MAX_CAND_METHODS)
+        .map(|name| {
+            format!(
+                "{CAND_METHOD}{name}@{}:{}:{}:{}",
+                comment.start_byte(),
+                comment.end_byte(),
+                comment.start_position().row,
+                comment.start_position().column
+            )
+        })
+        .collect();
+    for tag in tags {
+        if !out.symbols[index].attributes.contains(&tag) {
+            out.symbols[index].attributes.push(tag);
+        }
+    }
+}
+fn parse_cand_method(attr: &str) -> Option<(&str, [usize; 4])> {
+    let rest = attr.strip_prefix(CAND_METHOD)?;
+    let (name, loc) = rest.split_once('@')?;
+    let mut it = loc.split(':').map(|n| n.parse::<usize>().ok());
+    let loc = [it.next()??, it.next()??, it.next()??, it.next()??];
+    it.next().is_none().then_some((name, loc))
+}
 const CAND_SCOPE: &str = "laravel:cand:scope";
 const CAND_RELATION: &str = "laravel:cand:relation:";
 /// Static facts about the methods of a class that has no direct Laravel role
@@ -268,12 +402,7 @@ const CAND_RELATION: &str = "laravel:cand:relation:";
 /// the only way a class that later gains the Eloquent role transitively can
 /// get scope aliases and relation tags. Only methods with the evidence are
 /// tagged; the tags are inert until [`resolve_inherited_roles`] promotes them.
-fn tag_candidates(
-    class_node: Node,
-    s: &str,
-    out: &mut FileSymbols,
-    class: &Symbol,
-) {
+fn tag_candidates(class_node: Node, s: &str, out: &mut FileSymbols, class: &Symbol) {
     let Some(body) = class_node.child_by_field_name("body") else {
         return;
     };
@@ -361,6 +490,7 @@ pub fn enrich(root: Node, s: &str, out: &mut FileSymbols, cancel: &AtomicBool) {
             let Some(kind) = role(&class) else {
                 if !class.related.is_empty() {
                     tag_candidates(n, s, out, &class);
+                    tag_facade_candidates(n, s, out, index);
                 }
                 continue;
             };
@@ -395,9 +525,10 @@ pub fn enrich(root: Node, s: &str, out: &mut FileSymbols, cancel: &AtomicBool) {
                             &class.namespace,
                             &out.symbols,
                         );
-                        let callable = legacy_scope_name(method_name).or_else(|| {
-                            attribute_scope.then(|| method_name.to_owned())
-                        });
+                        let callable =
+                            legacy_scope_name(method_name).or_else(|| {
+                                attribute_scope.then(|| method_name.to_owned())
+                            });
                         if let Some(callable) = callable {
                             if original.visibility.as_deref() != Some("private")
                                 && aliases.len() < 4096
@@ -436,31 +567,7 @@ pub fn enrich(root: Node, s: &str, out: &mut FileSymbols, cancel: &AtomicBool) {
             }
             if kind == "facade" {
                 if let Some((comment, body)) = doc(n, s) {
-                    for line in body.lines() {
-                        let line = line
-                            .trim()
-                            .trim_start_matches('/')
-                            .trim_start_matches('*')
-                            .trim();
-                        let Some(rest) = line.strip_prefix("@method ") else {
-                            continue;
-                        };
-                        let Some(rest) = rest.strip_prefix("static ") else {
-                            continue;
-                        };
-                        let Some((head, _)) = rest.split_once('(') else {
-                            continue;
-                        };
-                        let Some(name) =
-                            head.split_whitespace().last().filter(|name| {
-                                !name.is_empty()
-                                    && name
-                                        .chars()
-                                        .all(|c| c.is_alphanumeric() || c == '_')
-                            })
-                        else {
-                            continue;
-                        };
+                    for name in facade_method_names(body) {
                         if aliases.len() >= 4096
                             || aliases.iter().any(|sym: &Symbol| {
                                 sym.container.as_deref() == Some(&class.qualified)
@@ -530,17 +637,15 @@ fn parent_short_name<'a>(decl: Node, s: &'a str) -> Option<&'a str> {
 fn is_provider(class: &Symbol, decl: Node, s: &str) -> bool {
     // A direct role, or an `extends` parent named *ServiceProvider. Traits
     // and interfaces (`use HandlesServiceProvider;`) never make a provider.
-    class.attributes.iter().any(|a| a == "laravel:service-provider")
+    class
+        .attributes
+        .iter()
+        .any(|a| a == "laravel:service-provider")
         || parent_short_name(decl, s).is_some_and(|n| n.ends_with("ServiceProvider"))
 }
 /// `Foo::class` as a resolved class name. `self`, `static`, `parent` and
 /// dynamic scopes are not static evidence and give None.
-fn class_constant(
-    n: Node,
-    s: &str,
-    ns: &str,
-    symbols: &[Symbol],
-) -> Option<String> {
+fn class_constant(n: Node, s: &str, ns: &str, symbols: &[Symbol]) -> Option<String> {
     if n.kind() != "class_constant_access_expression" || n.named_child_count() != 2 {
         return None;
     }
@@ -552,7 +657,10 @@ fn class_constant(
         return None;
     }
     let text = source(scope, s);
-    if matches!(text.to_ascii_lowercase().as_str(), "self" | "static" | "parent") {
+    if matches!(
+        text.to_ascii_lowercase().as_str(),
+        "self" | "static" | "parent"
+    ) {
         return None;
     }
     Some(resolve(text, ns, symbols))
@@ -570,8 +678,11 @@ fn count_returns(body: Node) -> usize {
         }
         match n.kind() {
             "return_statement" => count += 1,
-            "anonymous_function" | "arrow_function" | "function_definition"
-            | "class_declaration" | "anonymous_class" => continue,
+            "anonymous_function"
+            | "arrow_function"
+            | "function_definition"
+            | "class_declaration"
+            | "anonymous_class" => continue,
             _ => {}
         }
         let mut c = n.walk();
@@ -617,7 +728,10 @@ fn created_class(
         .named_children(&mut c)
         .find(|c| matches!(c.kind(), "name" | "qualified_name"))?;
     let text = source(name, s);
-    if matches!(text.to_ascii_lowercase().as_str(), "self" | "static" | "parent") {
+    if matches!(
+        text.to_ascii_lowercase().as_str(),
+        "self" | "static" | "parent"
+    ) {
         return None;
     }
     Some(resolve(text, ns, symbols))
@@ -647,7 +761,12 @@ fn call_args<'a>(call: Node<'a>) -> Option<Vec<Node<'a>>> {
 /// left out. Never used for completion or search. Consumers must key a binding
 /// by (path, byte), not by `qualified`: the same abstract bound twice in one
 /// provider repeats the qualified name.
-pub fn enrich_bindings(root: Node, s: &str, out: &mut FileSymbols, cancel: &AtomicBool) {
+pub fn enrich_bindings(
+    root: Node,
+    s: &str,
+    out: &mut FileSymbols,
+    cancel: &AtomicBool,
+) {
     if !s.contains("ServiceProvider") {
         return;
     }
@@ -690,7 +809,8 @@ pub fn enrich_bindings(root: Node, s: &str, out: &mut FileSymbols, cancel: &Atom
             .named_children(&mut c)
             .filter(|m| {
                 m.kind() == "method_declaration"
-                    && class_name(*m, s).is_some_and(|n| matches!(n, "register" | "boot"))
+                    && class_name(*m, s)
+                        .is_some_and(|n| matches!(n, "register" | "boot"))
             })
             .collect();
         for method in methods {
@@ -733,7 +853,9 @@ pub fn enrich_bindings(root: Node, s: &str, out: &mut FileSymbols, cancel: &Atom
                             }
                             _ => None,
                         };
-                        if let (Some(abstract_), Some(concrete)) = (abstract_, concrete) {
+                        if let (Some(abstract_), Some(concrete)) =
+                            (abstract_, concrete)
+                        {
                             let start = node.start_position();
                             found.push(Symbol {
                                 name: abstract_
@@ -935,9 +1057,12 @@ pub fn enrich_listeners(
                             else {
                                 continue;
                             };
-                            let Some(event) =
-                                class_constant(key, s, &class.namespace, &out.symbols)
-                            else {
+                            let Some(event) = class_constant(
+                                key,
+                                s,
+                                &class.namespace,
+                                &out.symbols,
+                            ) else {
                                 continue;
                             };
                             if list.kind() != "array_creation_expression" {
@@ -951,11 +1076,22 @@ pub fn enrich_listeners(
                                 if item.named_child_count() != 1 {
                                     continue;
                                 }
-                                if let Some(listener) = item.named_child(0).and_then(|v| {
-                                    class_constant(v, s, &class.namespace, &out.symbols)
-                                }) {
+                                if let Some(listener) =
+                                    item.named_child(0).and_then(|v| {
+                                        class_constant(
+                                            v,
+                                            s,
+                                            &class.namespace,
+                                            &out.symbols,
+                                        )
+                                    })
+                                {
                                     found.push(listener_symbol(
-                                        &class, &event, &listener, "listen-property", item,
+                                        &class,
+                                        &event,
+                                        &listener,
+                                        "listen-property",
+                                        item,
                                     ));
                                 }
                             }
@@ -976,7 +1112,9 @@ pub fn enrich_listeners(
                         break;
                     }
                     if node.kind() == "scoped_call_expression"
-                        && node.child_by_field_name("name").is_some_and(|m| source(m, s) == "listen")
+                        && node
+                            .child_by_field_name("name")
+                            .is_some_and(|m| source(m, s) == "listen")
                         && node.child_by_field_name("scope").is_some_and(|sc| {
                             resolve(source(sc, s), &class.namespace, &out.symbols)
                                 == EVENT_FACADE
@@ -984,9 +1122,21 @@ pub fn enrich_listeners(
                     {
                         if let Some(args) = call_args(node) {
                             if args.len() == 2 {
-                                let event = class_constant(args[0], s, &class.namespace, &out.symbols);
-                                let listener = listener_class(args[1], s, &class.namespace, &out.symbols);
-                                if let (Some(event), Some(listener)) = (event, listener) {
+                                let event = class_constant(
+                                    args[0],
+                                    s,
+                                    &class.namespace,
+                                    &out.symbols,
+                                );
+                                let listener = listener_class(
+                                    args[1],
+                                    s,
+                                    &class.namespace,
+                                    &out.symbols,
+                                );
+                                if let (Some(event), Some(listener)) =
+                                    (event, listener)
+                                {
                                     found.push(listener_symbol(
                                         &class, &event, &listener, "facade", node,
                                     ));
@@ -1007,7 +1157,8 @@ pub fn enrich_listeners(
                     break;
                 }
                 if member.kind() != "method_declaration"
-                    || !class_name(*member, s).is_some_and(|n| matches!(n, "handle" | "__invoke"))
+                    || !class_name(*member, s)
+                        .is_some_and(|n| matches!(n, "handle" | "__invoke"))
                 {
                     continue;
                 }
@@ -1026,13 +1177,21 @@ pub fn enrich_listeners(
                     .and_then(|t| plain_type(t, s, &class.namespace, &out.symbols))
                 {
                     found.push(listener_symbol(
-                        &class, &event, &class.qualified, "discovered", *member,
+                        &class,
+                        &event,
+                        &class.qualified,
+                        "discovered",
+                        *member,
                     ));
                 }
             }
         }
     }
-    let discovered = |l: &Symbol| l.attributes.first().is_some_and(|a| a.ends_with(":discovered"));
+    let discovered = |l: &Symbol| {
+        l.attributes
+            .first()
+            .is_some_and(|a| a.ends_with(":discovered"))
+    };
     found.sort_by_key(|l| (discovered(l), l.byte));
     let mut seen = std::collections::HashSet::new();
     found.retain(|l| seen.insert((l.target.clone(), l.related.first().cloned())));
@@ -1119,21 +1278,36 @@ mod tests {
     fn transitive_model_gets_scope_aliases_and_relation_tags() {
         let mut m = scan_files(&[("a.php", BASE_MODEL), ("b.php", KID)]);
         // Before the project pass nothing is promoted, only inert candidates.
-        assert!(!all(&m).any(|s| s.attributes.iter().any(|a| a == "laravel:local-scope")));
+        assert!(
+            !all(&m)
+                .any(|s| s.attributes.iter().any(|a| a == "laravel:local-scope"))
+        );
         assert_eq!(resolve_inherited_roles(&mut m), 1);
         assert!(has(&m, "App\\Kid", "laravel:eloquent-model"));
         for name in ["paid", "recent"] {
             let s = all(&m)
-                .find(|s| s.name == name && s.is_static && s.container.as_deref() == Some("App\\Kid"))
+                .find(|s| {
+                    s.name == name
+                        && s.is_static
+                        && s.container.as_deref() == Some("App\\Kid")
+                })
                 .unwrap_or_else(|| panic!("alias {name}"));
             assert!(s.target.is_some());
             assert_eq!(s.visibility.as_deref(), Some("public"));
             assert!(s.attributes.iter().any(|a| a == "laravel:local-scope"));
         }
-        assert!(!all(&m).any(|s| s.name == "hidden"), "private scope gets no alias");
-        assert!(!all(&m).any(|s| s.name == "plain" && s.attributes.iter().any(|a| a.starts_with("laravel:"))));
-        assert!(all(&m).any(|s| s.name == "user"
-            && s.attributes.iter().any(|a| a == "laravel:relation:belongsTo")));
+        assert!(
+            !all(&m).any(|s| s.name == "hidden"),
+            "private scope gets no alias"
+        );
+        assert!(!all(&m).any(|s| s.name == "plain"
+            && s.attributes.iter().any(|a| a.starts_with("laravel:"))));
+        assert!(all(&m).any(|s| {
+            s.name == "user"
+                && s.attributes
+                    .iter()
+                    .any(|a| a == "laravel:relation:belongsTo")
+        }));
         // Second run: nothing more is added.
         let before = all(&m).count();
         assert_eq!(resolve_inherited_roles(&mut m), 0);
@@ -1146,7 +1320,73 @@ mod tests {
         let mut m = scan_files(&[("a.php", provider), ("b.php", kid)]);
         assert_eq!(resolve_inherited_roles(&mut m), 1);
         assert!(has(&m, "App\\K", "laravel:service-provider"));
-        assert!(!all(&m).any(|s| s.attributes.iter().any(|a| a == "laravel:local-scope" || a.starts_with("laravel:relation:"))));
+        assert!(!all(&m).any(|s| s.attributes.iter().any(|a| a
+            == "laravel:local-scope"
+            || a.starts_with("laravel:relation:"))));
+    }
+    const BASE_FACADE: &str = "<?php namespace App; use Illuminate\\Support\\Facades\\Facade; class BaseFacade extends Facade {}";
+    const KID_FACADE: &str = "<?php namespace App;\n/** @method static string send(string $text)\n * @method static string send(string $text)\n * @method string notStatic()\n * @method static void queue() */\nclass Mail extends BaseFacade { public function queue() {} }";
+    #[test]
+    fn transitive_facade_upgrades_documented_static_methods() {
+        let mut m = scan_files(&[("a.php", BASE_FACADE), ("b.php", KID_FACADE)]);
+        // Before the project pass the generic docblock pass has already added
+        // the member, labelled as a plain documented member.
+        assert!(all(&m).any(|s| s.name == "send"
+            && s.attributes.iter().any(|a| a == "phpdoc:member")));
+        assert_eq!(resolve_inherited_roles(&mut m), 1);
+        assert!(has(&m, "App\\Mail", "laravel:facade"));
+        let sends: Vec<_> = all(&m).filter(|s| s.name == "send").collect();
+        assert_eq!(sends.len(), 1, "duplicate @method lines collapse");
+        let send = sends[0];
+        assert!(send.is_static);
+        assert_eq!(send.container.as_deref(), Some("App\\Mail"));
+        assert_eq!(send.attributes, vec!["laravel:facade-phpdoc".to_string()]);
+        assert_eq!(send.target.as_deref(), Some("App\\Mail"));
+        assert!(send.byte < send.end);
+        // Non-static docs are not facade methods: left as plain documented.
+        let ns: Vec<_> = all(&m).filter(|s| s.name == "notStatic").collect();
+        assert!(
+            ns.iter()
+                .all(|s| s.attributes.iter().all(|a| a != "laravel:facade-phpdoc"))
+        );
+        // A real member wins over the doc.
+        let queue: Vec<_> = all(&m).filter(|s| s.name == "queue").collect();
+        assert_eq!(queue.len(), 1);
+        assert!(
+            queue[0]
+                .attributes
+                .iter()
+                .all(|a| a != "laravel:facade-phpdoc")
+        );
+        let before = all(&m).count();
+        assert_eq!(resolve_inherited_roles(&mut m), 0);
+        assert_eq!(all(&m).count(), before);
+    }
+    #[test]
+    fn candidate_method_tags_round_trip_and_reject_garbage() {
+        assert_eq!(
+            parse_cand_method("laravel:cand:method:send@10:20:1:2"),
+            Some(("send", [10, 20, 1, 2]))
+        );
+        for bad in [
+            "laravel:cand:method:send",
+            "laravel:cand:method:x@1:2:3",
+            "laravel:cand:method:x@1:2:3:4:5",
+            "laravel:cand:method:x@a:2:3:4",
+            "other",
+        ] {
+            assert_eq!(parse_cand_method(bad), None, "{bad}");
+        }
+    }
+    #[test]
+    fn non_facade_subclass_with_method_docs_gets_nothing() {
+        let kid = "<?php namespace App;\n/** @method static string send() */\nclass Plain extends Unrelated {}";
+        let mut m = scan_files(&[("a.php", BASE_FACADE), ("b.php", kid)]);
+        assert_eq!(resolve_inherited_roles(&mut m), 0);
+        assert!(
+            !all(&m)
+                .any(|s| s.attributes.iter().any(|a| a == "laravel:facade-phpdoc"))
+        );
     }
     #[test]
     fn transitive_scope_does_not_shadow_a_real_member() {
@@ -1161,7 +1401,12 @@ mod tests {
     fn no_candidate_tags_without_a_parent() {
         let text = "<?php namespace App; class Solo { public function scopePaid($q){} public function a(){return $this->hasMany(X::class);} }";
         let m = scan_files(&[("a.php", text)]);
-        assert!(!all(&m).any(|s| s.attributes.iter().any(|a| a.starts_with("laravel:cand:"))));
+        assert!(
+            !all(&m).any(|s| s
+                .attributes
+                .iter()
+                .any(|a| a.starts_with("laravel:cand:")))
+        );
     }
     #[test]
     fn model_scopes_aliases_and_role() {
@@ -1250,7 +1495,10 @@ mod tests {
             .map(|(i, symbols)| {
                 (
                     std::path::PathBuf::from(format!("f{i}.php")),
-                    FileSymbols { symbols, malformed: false },
+                    FileSymbols {
+                        symbols,
+                        malformed: false,
+                    },
                 )
             })
             .collect()
@@ -1260,9 +1508,9 @@ mod tests {
         q: &str,
         attr: &str,
     ) -> bool {
-        m.values().flat_map(|f| &f.symbols).any(|s| {
-            s.qualified == q && s.attributes.iter().any(|a| a == attr)
-        })
+        m.values()
+            .flat_map(|f| &f.symbols)
+            .any(|s| s.qualified == q && s.attributes.iter().any(|a| a == attr))
     }
     const MODEL: &str = "Illuminate\\Database\\Eloquent\\Model";
     #[test]
@@ -1341,7 +1589,11 @@ mod tests {
         let mut m = files(vec![syms]);
         resolve_inherited_roles(&mut m);
         assert!(has(&m, &format!("C\\C{n}"), "laravel:eloquent-model"));
-        assert!(!has(&m, &format!("C\\C{}", n + 1), "laravel:eloquent-model"));
+        assert!(!has(
+            &m,
+            &format!("C\\C{}", n + 1),
+            "laravel:eloquent-model"
+        ));
     }
     #[test]
     fn role_flows_from_class_parent_and_existing_role_kept() {
@@ -1364,7 +1616,11 @@ mod tests {
         // Roles come from class ancestors with a direct role. An interface in
         // the chain is walked (so it cannot hide a class parent) but is never
         // a source of a role by itself.
-        let mut iface = class("Q\\Queueable", &["Illuminate\\Contracts\\Queue\\ShouldQueue"], &[]);
+        let mut iface = class(
+            "Q\\Queueable",
+            &["Illuminate\\Contracts\\Queue\\ShouldQueue"],
+            &[],
+        );
         iface.kind = Kind::Interface;
         let mut m = files(vec![
             vec![iface],
@@ -1408,9 +1664,11 @@ mod tests {
             vec![class("D\\Sub", &["D\\Direct"], &[])],
         ]);
         assert_eq!(resolve_inherited_roles(&mut m), 0);
-        assert!(!m.values().flat_map(|f| &f.symbols).any(|s| {
-            s.attributes.iter().any(|a| a.starts_with("laravel:"))
-        }));
+        assert!(
+            !m.values()
+                .flat_map(|f| &f.symbols)
+                .any(|s| { s.attributes.iter().any(|a| a.starts_with("laravel:")) })
+        );
     }
     #[test]
     fn no_laravel_evidence_is_a_no_op() {
@@ -1474,7 +1732,9 @@ mod tests {
     fn bindings_only_in_service_providers_and_laravel_projects() {
         let plain = "<?php namespace A; class P { public function register() { $this->app->bind(X::class, Y::class); } }";
         assert!(bindings(plain).is_empty());
-        let text = format!("{PROVIDER}public function register() {{ $this->app->bind(Pay::class, Stripe::class); }} }}");
+        let text = format!(
+            "{PROVIDER}public function register() {{ $this->app->bind(Pay::class, Stripe::class); }} }}"
+        );
         let off = super::super::scanner::scan_laravel(
             &text,
             &AtomicBool::new(false),
@@ -1545,8 +1805,16 @@ mod tests {
         let f = listeners(&only);
         assert_eq!(f.len(), 2, "{f:?}");
         assert_eq!(
-            (f[0].related[0].as_str(), f[0].target.as_deref(), f[0].attributes[0].as_str()),
-            ("App\\Events\\Paid", Some("App\\Listeners\\Log"), "laravel:listener:facade")
+            (
+                f[0].related[0].as_str(),
+                f[0].target.as_deref(),
+                f[0].attributes[0].as_str()
+            ),
+            (
+                "App\\Events\\Paid",
+                Some("App\\Listeners\\Log"),
+                "laravel:listener:facade"
+            )
         );
         assert_eq!(f[1].target.as_deref(), Some("App\\Listeners\\Mail"));
         assert_eq!(l[0].container.as_deref(), Some("App\\Providers\\E"));
@@ -1569,8 +1837,15 @@ mod tests {
     fn listeners_need_laravel_and_a_provider() {
         let plain = "<?php namespace A; class P { protected $listen = [X::class => [Y::class]]; public function boot() { Event::listen(X::class, Y::class); } }";
         assert!(listeners(plain).is_empty());
-        let text = format!("{EVENTS}protected $listen = [Paid::class => [Mail::class]]; }}");
-        let off = super::super::scanner::scan_laravel(&text, &AtomicBool::new(false), false).unwrap();
+        let text = format!(
+            "{EVENTS}protected $listen = [Paid::class => [Mail::class]]; }}"
+        );
+        let off = super::super::scanner::scan_laravel(
+            &text,
+            &AtomicBool::new(false),
+            false,
+        )
+        .unwrap();
         assert!(!off.symbols.iter().any(|s| s.kind == Kind::Listener));
     }
 
