@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-const VERSION: u32 = 11;
+const VERSION: u32 = 12;
 const MAX_BYTES: u64 = crate::walker::MAX_FILE_BYTES;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedFile {
@@ -63,35 +63,50 @@ fn manifest_bytes(
     let manifest = IndexedFilesManifest {
         version: 1,
         cache_sha256: format!("{:x}", Sha256::digest(cache_bytes)),
-        files: cache.files.iter().filter_map(|(path, file)| {
-            let relative = path.strip_prefix(root).ok()?;
-            let portable = relative.components()
-                .map(|part| part.as_os_str().to_string_lossy())
-                .collect::<Vec<_>>().join("/");
-            Some(IndexedFile {
-                path: PathBuf::from(portable),
-                content_hash: file.hash.clone(),
-                malformed: file.symbols.malformed,
-                symbols: file.symbols.symbols.iter().map(|symbol| IndexedSymbol {
-                    name: symbol.name.clone(),
-                    qualified: symbol.qualified.clone(),
-                    kind: symbol.kind.clone(),
-                    line: symbol.line,
-                    column: symbol.column,
-                }).collect(),
+        files: cache
+            .files
+            .iter()
+            .filter_map(|(path, file)| {
+                let relative = path.strip_prefix(root).ok()?;
+                let portable = relative
+                    .components()
+                    .map(|part| part.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                Some(IndexedFile {
+                    path: PathBuf::from(portable),
+                    content_hash: file.hash.clone(),
+                    malformed: file.symbols.malformed,
+                    symbols: file
+                        .symbols
+                        .symbols
+                        .iter()
+                        .map(|symbol| IndexedSymbol {
+                            name: symbol.name.clone(),
+                            qualified: symbol.qualified.clone(),
+                            kind: symbol.kind.clone(),
+                            line: symbol.line,
+                            column: symbol.column,
+                        })
+                        .collect(),
+                })
             })
-        }).collect(),
+            .collect(),
     };
     struct BoundedBytes(Vec<u8>);
     impl Write for BoundedBytes {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
             if self.0.len().saturating_add(bytes.len()) > 64 * 1024 * 1024 {
-                return Err(std::io::Error::other("indexed-files inspection manifest exceeds 64MiB"));
+                return Err(std::io::Error::other(
+                    "indexed-files inspection manifest exceeds 64MiB",
+                ));
             }
             self.0.extend_from_slice(bytes);
             Ok(bytes.len())
         }
-        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
     let mut output = BoundedBytes(Vec::new());
     serde_json::to_writer(&mut output, &manifest).map_err(std::io::Error::other)?;
@@ -151,13 +166,13 @@ fn is_vendor(vendor: &Path, path: &Path) -> bool {
 /// only when completing inside the same class. Project files are never trimmed.
 fn trim_vendor(symbols: &mut FileSymbols) {
     symbols.symbols.retain(|s| {
-        !matches!(
-            s.kind,
-            scanner::Kind::Import | scanner::Kind::Attribute
-        ) && !s.kind.index_only()
+        !matches!(s.kind, scanner::Kind::Import | scanner::Kind::Attribute)
+            && !s.kind.index_only()
             && !(matches!(
                 s.kind,
-                scanner::Kind::Method | scanner::Kind::Property | scanner::Kind::Constant
+                scanner::Kind::Method
+                    | scanner::Kind::Property
+                    | scanner::Kind::Constant
             ) && s.visibility.as_deref() == Some("private"))
     });
 }
@@ -297,16 +312,24 @@ impl Engine {
             })
             .unwrap_or_default();
         #[derive(Deserialize)]
-        struct ManifestHeader { version: u32, cache_sha256: String }
+        struct ManifestHeader {
+            version: u32,
+            cache_sha256: String,
+        }
         let manifest_valid = (|| -> Option<bool> {
             let file = fs::File::open(dir.join("indexed-files-v1.json")).ok()?;
             let mut bytes = Vec::new();
-            file.take(64 * 1024 * 1024 + 1).read_to_end(&mut bytes).ok()?;
-            if bytes.len() > 64 * 1024 * 1024 { return None; }
+            file.take(64 * 1024 * 1024 + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            if bytes.len() > 64 * 1024 * 1024 {
+                return None;
+            }
             // Unknown fields are skipped, not allocated as a second symbol map.
             let manifest: ManifestHeader = serde_json::from_slice(&bytes).ok()?;
             Some(manifest.version == 1 && manifest.cache_sha256 == cache_sha256)
-        })().unwrap_or(false);
+        })()
+        .unwrap_or(false);
         let hot = Mutex::new(derive_hot(&cache));
         Ok(Self {
             index,
@@ -422,7 +445,8 @@ impl Engine {
                             if matches!(
                                 symbol.kind,
                                 scanner::Kind::Import | scanner::Kind::Attribute
-                            ) || symbol.kind.index_only() {
+                            ) || symbol.kind.index_only()
+                            {
                                 continue;
                             }
                             entries.push(IndexEntry {
@@ -505,7 +529,11 @@ impl Engine {
             .count();
         let manifest_path = self.cache_path.with_file_name("indexed-files-v1.json");
         let metadata_changed = next.files.iter().any(|(path, file)| {
-            self.cache.files.get(path).is_none_or(|old| old.size != file.size || old.modified != file.modified || old.hash != file.hash)
+            self.cache.files.get(path).is_none_or(|old| {
+                old.size != file.size
+                    || old.modified != file.modified
+                    || old.hash != file.hash
+            })
         });
         if replacements.is_empty()
             && removed_count == 0
@@ -514,7 +542,10 @@ impl Engine {
             && !metadata_changed
             && ((self.manifest_valid && manifest_path.is_file())
                 || self.manifest_failed_for.as_ref() == Some(&self.cache_sha256))
-            && !self.cache_path.with_file_name("php-cache-commit.pending").exists()
+            && !self
+                .cache_path
+                .with_file_name("php-cache-commit.pending")
+                .exists()
         {
             self.cache = next;
             return Ok(progress);
@@ -564,17 +595,23 @@ impl Engine {
         // Tantivy already committed. Keep the live snapshot consistent even
         // if cache persistence fails; pending marker forces recovery on reopen.
         atomic_sidecar(&self.cache_path, &cache_bytes)?;
-        let manifest_result = manifest.and_then(|bytes| atomic_sidecar(&manifest_path, &bytes));
+        let manifest_result =
+            manifest.and_then(|bytes| atomic_sidecar(&manifest_path, &bytes));
         self.cache_sha256 = format!("{:x}", Sha256::digest(&cache_bytes));
         self.manifest_valid = manifest_result.is_ok();
-        self.manifest_failed_for = (!self.manifest_valid).then(|| self.cache_sha256.clone());
+        self.manifest_failed_for =
+            (!self.manifest_valid).then(|| self.cache_sha256.clone());
         if let Err(error) = manifest_result {
             if manifest_path.is_file() {
                 if let Err(cleanup) = fs::remove_file(&manifest_path) {
-                    progress.warnings.push(format!("Cannot remove stale inspection manifest: {cleanup}"));
+                    progress.warnings.push(format!(
+                        "Cannot remove stale inspection manifest: {cleanup}"
+                    ));
                 }
             }
-            progress.warnings.push(format!("Indexed-files inspection manifest unavailable: {error}"));
+            progress.warnings.push(format!(
+                "Indexed-files inspection manifest unavailable: {error}"
+            ));
         }
         fs::remove_file(marker)?;
         Ok(progress)
@@ -944,33 +981,78 @@ mod tests {
         let dir = temp.path().join("index");
         fs::create_dir_all(root.join("app/Services")).unwrap();
         let path = root.join("app/Services/InvoiceService.php");
-        fs::write(&path, "<?php namespace App\\Services; class InvoiceService {}").unwrap();
+        fs::write(
+            &path,
+            "<?php namespace App\\Services; class InvoiceService {}",
+        )
+        .unwrap();
         let cancel = AtomicBool::new(false);
         let read = || -> IndexedFilesManifest {
             let bytes = fs::read(dir.join("indexed-files-v1.json")).unwrap();
-            let manifest: IndexedFilesManifest = serde_json::from_slice(&bytes).unwrap();
+            let manifest: IndexedFilesManifest =
+                serde_json::from_slice(&bytes).unwrap();
             let cache = fs::read(dir.join("php-symbol-cache-v1.json")).unwrap();
-            assert_eq!(manifest.cache_sha256, format!("{:x}", Sha256::digest(cache)));
+            assert_eq!(
+                manifest.cache_sha256,
+                format!("{:x}", Sha256::digest(cache))
+            );
             assert_eq!(manifest.version, 1);
             manifest
         };
         let mut engine = Engine::open(&dir).unwrap();
-        assert_eq!(engine.reconcile(&root, &BTreeSet::new(), &cancel).unwrap().parsed, 1);
+        assert_eq!(
+            engine
+                .reconcile(&root, &BTreeSet::new(), &cancel)
+                .unwrap()
+                .parsed,
+            1
+        );
         let manifest = read();
-        assert_eq!(manifest.files[0].path, PathBuf::from("app/Services/InvoiceService.php"));
-        assert!(manifest.files[0].symbols.iter().any(|s| s.qualified == "App\\Services\\InvoiceService"));
+        assert_eq!(
+            manifest.files[0].path,
+            PathBuf::from("app/Services/InvoiceService.php")
+        );
+        assert!(
+            manifest.files[0]
+                .symbols
+                .iter()
+                .any(|s| s.qualified == "App\\Services\\InvoiceService")
+        );
         drop(engine);
         let mut engine = Engine::open(&dir).unwrap();
-        assert_eq!(engine.reconcile(&root, &BTreeSet::new(), &cancel).unwrap().reused, 1);
-        fs::write(&path, "<?php namespace App\\Services; class UpdatedBillingService {}").unwrap();
-        engine.reconcile(&root, &BTreeSet::from([path.clone()]), &cancel).unwrap();
-        assert!(read().files[0].symbols.iter().any(|s| s.name == "UpdatedBillingService"));
+        assert_eq!(
+            engine
+                .reconcile(&root, &BTreeSet::new(), &cancel)
+                .unwrap()
+                .reused,
+            1
+        );
+        fs::write(
+            &path,
+            "<?php namespace App\\Services; class UpdatedBillingService {}",
+        )
+        .unwrap();
+        engine
+            .reconcile(&root, &BTreeSet::from([path.clone()]), &cancel)
+            .unwrap();
+        assert!(
+            read().files[0]
+                .symbols
+                .iter()
+                .any(|s| s.name == "UpdatedBillingService")
+        );
         let moved = root.join("app/Services/BillingService.php");
         fs::rename(&path, &moved).unwrap();
-        engine.reconcile(&root, &BTreeSet::from([path,moved.clone()]), &cancel).unwrap();
-        assert_eq!(read().files[0].path, PathBuf::from("app/Services/BillingService.php"));
+        engine
+            .reconcile(&root, &BTreeSet::from([path, moved.clone()]), &cancel)
+            .unwrap();
+        assert_eq!(
+            read().files[0].path,
+            PathBuf::from("app/Services/BillingService.php")
+        );
         fs::remove_file(dir.join("indexed-files-v1.json")).unwrap();
-        let regenerated = engine.reconcile(&root, &BTreeSet::new(), &cancel).unwrap();
+        let regenerated =
+            engine.reconcile(&root, &BTreeSet::new(), &cancel).unwrap();
         assert_eq!(regenerated.reused, 1);
         assert_eq!(regenerated.parsed, 0);
         assert_eq!(read().files.len(), 1);
@@ -991,10 +1073,17 @@ mod tests {
         let path = root.join("Before.php");
         fs::write(&path, "<?php class Before {}").unwrap();
         let mut engine = Engine::open(&dir).unwrap();
-        engine.reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false)).unwrap();
+        engine
+            .reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false))
+            .unwrap();
         let before = fs::read(dir.join("indexed-files-v1.json")).unwrap();
         fs::write(&path, "<?php class After {}").unwrap();
-        assert!(engine.reconcile(&root, &BTreeSet::from([path]), &AtomicBool::new(true)).unwrap().cancelled);
+        assert!(
+            engine
+                .reconcile(&root, &BTreeSet::from([path]), &AtomicBool::new(true))
+                .unwrap()
+                .cancelled
+        );
         assert_eq!(fs::read(dir.join("indexed-files-v1.json")).unwrap(), before);
         assert!(!engine.symbols("Before", 10).is_empty());
     }
@@ -1014,7 +1103,10 @@ mod tests {
         let progress = engine.reconcile(&root, &BTreeSet::new(), &cancel).unwrap();
         assert_eq!(progress.parsed, 0);
         assert_eq!(progress.reused, 1);
-        let stored: Cache = serde_json::from_slice(&fs::read(dir.join("php-symbol-cache-v1.json")).unwrap()).unwrap();
+        let stored: Cache = serde_json::from_slice(
+            &fs::read(dir.join("php-symbol-cache-v1.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(stored.files[&path].modified, metadata(&path).unwrap().1);
         assert_ne!(stored.files[&path].modified, 0);
     }
@@ -1028,19 +1120,30 @@ mod tests {
         fs::write(root.join("A.php"), "<?php class Available {}").unwrap();
         let mut engine = Engine::open(&dir).unwrap();
         fs::create_dir(dir.join("indexed-files-v1.json")).unwrap();
-        let progress = engine.reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false)).unwrap();
-        assert!(progress.warnings.iter().any(|w| w.contains("inspection manifest unavailable")));
+        let progress = engine
+            .reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false))
+            .unwrap();
+        assert!(
+            progress
+                .warnings
+                .iter()
+                .any(|w| w.contains("inspection manifest unavailable"))
+        );
         assert_eq!(engine.symbols("Available", 10).len(), 1);
         assert!(!dir.join("php-cache-commit.pending").exists());
         // A repeated no-op must not try the failed inspection write again.
-        let repeated = engine.reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false)).unwrap();
+        let repeated = engine
+            .reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false))
+            .unwrap();
         assert_eq!(repeated.reused, 1);
         assert!(repeated.warnings.is_empty());
         drop(engine);
         let mut engine = Engine::open(&dir).unwrap();
         assert_eq!(engine.symbols("Available", 10).len(), 1);
         fs::remove_dir(dir.join("indexed-files-v1.json")).unwrap();
-        let progress = engine.reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false)).unwrap();
+        let progress = engine
+            .reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false))
+            .unwrap();
         assert_eq!(progress.reused, 1);
         assert!(dir.join("indexed-files-v1.json").is_file());
     }
@@ -1053,14 +1156,27 @@ mod tests {
         fs::write(root.join("A.php"), "<?php class Available {}").unwrap();
         let mut engine = Engine::open(&dir).unwrap();
         fs::create_dir(dir.join("php-symbol-cache-v1.json")).unwrap();
-        assert!(engine.reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false)).is_err());
+        assert!(
+            engine
+                .reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false))
+                .is_err()
+        );
         assert_eq!(engine.symbols("Available", 10).len(), 1);
         assert!(dir.join("php-cache-commit.pending").is_file());
         fs::remove_dir(dir.join("php-symbol-cache-v1.json")).unwrap();
-        assert_eq!(engine.reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false)).unwrap().reused, 1);
+        assert_eq!(
+            engine
+                .reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false))
+                .unwrap()
+                .reused,
+            1
+        );
         assert!(!dir.join("php-cache-commit.pending").exists());
         drop(engine);
-        assert_eq!(Engine::open(&dir).unwrap().symbols("Available", 10).len(), 1);
+        assert_eq!(
+            Engine::open(&dir).unwrap().symbols("Available", 10).len(),
+            1
+        );
     }
     fn vendor_fixture(temp: &Path) -> PathBuf {
         let root = temp.join("project");
@@ -1080,9 +1196,15 @@ mod tests {
             let methods = (0..50)
                 .map(|i| format!("public function open{i}() {{}}"))
                 .collect::<String>();
-            format!("<?php namespace {ns}; use Foo\\Bar; class {class} {{ {methods} private function hidden() {{}} private int $secret = 1; }}")
+            format!(
+                "<?php namespace {ns}; use Foo\\Bar; class {class} {{ {methods} private function hidden() {{}} private int $secret = 1; }}"
+            )
         };
-        fs::write(root.join("vendor/acme/pkg/lib/Thing.php"), body("Acme", "Thing")).unwrap();
+        fs::write(
+            root.join("vendor/acme/pkg/lib/Thing.php"),
+            body("Acme", "Thing"),
+        )
+        .unwrap();
         fs::write(root.join("src/Own.php"), body("App", "Own")).unwrap();
         root
     }
@@ -1099,37 +1221,87 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = vendor_fixture(temp.path());
         let mut engine = Engine::open(&temp.path().join("index")).unwrap();
-        engine.reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false)).unwrap();
+        engine
+            .reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false))
+            .unwrap();
         let vendor = symbols_of(&engine, "Thing.php");
         let own = symbols_of(&engine, "Own.php");
-        assert!(vendor.iter().any(|s| s.name == "open0"), "vendor public API is kept");
+        assert!(
+            vendor.iter().any(|s| s.name == "open0"),
+            "vendor public API is kept"
+        );
         assert!(!vendor.iter().any(|s| s.kind == scanner::Kind::Import));
-        assert!(!vendor.iter().any(|s| s.name == "hidden" || s.name == "secret"));
+        assert!(
+            !vendor
+                .iter()
+                .any(|s| s.name == "hidden" || s.name == "secret")
+        );
         assert!(own.iter().any(|s| s.kind == scanner::Kind::Import));
-        assert!(own.iter().any(|s| s.name == "hidden"), "project private members stay");
+        assert!(
+            own.iter().any(|s| s.name == "hidden"),
+            "project private members stay"
+        );
     }
     #[test]
     fn oversized_sidecar_drops_vendor_members_before_failing() {
         let temp = tempfile::tempdir().unwrap();
         let root = vendor_fixture(temp.path());
         let mut engine = Engine::open(&temp.path().join("index")).unwrap();
-        engine.reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false)).unwrap();
+        engine
+            .reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false))
+            .unwrap();
         let vendor = root.join("vendor").canonicalize().unwrap();
         let mut warnings = Vec::new();
-        let full = fit_sidecar(&mut engine.cache.clone(), &vendor, usize::MAX, &mut warnings).unwrap();
+        let full = fit_sidecar(
+            &mut engine.cache.clone(),
+            &vendor,
+            usize::MAX,
+            &mut warnings,
+        )
+        .unwrap();
         assert!(warnings.is_empty());
         // Tier 2 saves far more than 10 bytes (50 vendor methods).
         let mut cache = engine.cache.clone();
-        let fitted = fit_sidecar(&mut cache, &vendor, full.len() - 10, &mut warnings).unwrap();
+        let fitted =
+            fit_sidecar(&mut cache, &vendor, full.len() - 10, &mut warnings)
+                .unwrap();
         assert!(fitted.len() < full.len() - 10);
         assert_eq!(warnings.len(), 1);
-        let vendor_file = cache.files.iter().find(|(p, _)| p.ends_with("Thing.php")).unwrap().1;
-        assert!(vendor_file.symbols.symbols.iter().any(|s| s.name == "Thing"), "vendor types stay");
-        assert!(!vendor_file.symbols.symbols.iter().any(|s| s.name == "open0"));
-        let own_file = cache.files.iter().find(|(p, _)| p.ends_with("Own.php")).unwrap().1;
-        assert!(own_file.symbols.symbols.iter().any(|s| s.name == "open0"), "project symbols are never dropped");
+        let vendor_file = cache
+            .files
+            .iter()
+            .find(|(p, _)| p.ends_with("Thing.php"))
+            .unwrap()
+            .1;
+        assert!(
+            vendor_file
+                .symbols
+                .symbols
+                .iter()
+                .any(|s| s.name == "Thing"),
+            "vendor types stay"
+        );
+        assert!(
+            !vendor_file
+                .symbols
+                .symbols
+                .iter()
+                .any(|s| s.name == "open0")
+        );
+        let own_file = cache
+            .files
+            .iter()
+            .find(|(p, _)| p.ends_with("Own.php"))
+            .unwrap()
+            .1;
+        assert!(
+            own_file.symbols.symbols.iter().any(|s| s.name == "open0"),
+            "project symbols are never dropped"
+        );
         // Project files alone over the cap still fail, with no previous-generation claim.
-        let error = fit_sidecar(&mut engine.cache.clone(), &vendor, 1, &mut Vec::new()).unwrap_err();
+        let error =
+            fit_sidecar(&mut engine.cache.clone(), &vendor, 1, &mut Vec::new())
+                .unwrap_err();
         assert!(error.to_string().contains("project files alone"));
     }
     #[test]
@@ -1137,8 +1309,15 @@ mod tests {
         let old = r#"{"name":"A","qualified":"A","kind":"Class","namespace":"","container":null,"visibility":null,"is_static":false,"alias":null,"target":null,"attributes":[],"related":[],"byte":0,"end":1,"line":0,"column":0}"#;
         let symbol: scanner::Symbol = serde_json::from_str(old).unwrap();
         let slim = serde_json::to_string(&symbol).unwrap();
-        assert!(!slim.contains("container") && !slim.contains("is_static") && !slim.contains("attributes"));
-        assert_eq!(serde_json::from_str::<scanner::Symbol>(&slim).unwrap(), symbol);
+        assert!(
+            !slim.contains("container")
+                && !slim.contains("is_static")
+                && !slim.contains("attributes")
+        );
+        assert_eq!(
+            serde_json::from_str::<scanner::Symbol>(&slim).unwrap(),
+            symbol
+        );
     }
     #[test]
     fn corrupt_or_wrong_digest_manifest_regenerates_without_reparsing_source() {
@@ -1151,15 +1330,21 @@ mod tests {
         let mut engine = Engine::open(&dir).unwrap();
         engine.reconcile(&root, &BTreeSet::new(), &cancel).unwrap();
         drop(engine);
-        for broken in ["not json", r#"{"version":1,"cache_sha256":"wrong","files":[]}"#] {
+        for broken in [
+            "not json",
+            r#"{"version":1,"cache_sha256":"wrong","files":[]}"#,
+        ] {
             fs::write(dir.join("indexed-files-v1.json"), broken).unwrap();
             let mut engine = Engine::open(&dir).unwrap();
-            let progress = engine.reconcile(&root, &BTreeSet::new(), &cancel).unwrap();
+            let progress =
+                engine.reconcile(&root, &BTreeSet::new(), &cancel).unwrap();
             assert_eq!((progress.parsed, progress.reused), (0, 1));
-            let repaired: IndexedFilesManifest = serde_json::from_slice(&fs::read(dir.join("indexed-files-v1.json")).unwrap()).unwrap();
+            let repaired: IndexedFilesManifest = serde_json::from_slice(
+                &fs::read(dir.join("indexed-files-v1.json")).unwrap(),
+            )
+            .unwrap();
             assert_eq!(repaired.files.len(), 1);
             assert_ne!(repaired.cache_sha256, "wrong");
         }
     }
-
 }
