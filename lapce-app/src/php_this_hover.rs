@@ -48,6 +48,82 @@ pub fn member_at(line: &str, col: usize) -> Option<&str> {
     (s < e && (before.ends_with("$this->") || before.ends_with("$this?->"))).then(|| &line[s..e])
 }
 
+/// The function name when `col` is on the name of a plain global call such as
+/// `helper(` (optional leading backslash, optional space before the paren).
+/// Method and static calls, `new X(`, `function f(`, `fn(` and keywords give
+/// None.
+pub fn function_call_at(line: &str, col: usize) -> Option<&str> {
+    let mut col = col.min(line.len());
+    while !line.is_char_boundary(col) {
+        col -= 1;
+    }
+    let part = |c: char| is_name(c) || c == '\\';
+    let mut s = col;
+    while let Some(c) = line[..s].chars().next_back() {
+        if part(c) { s -= c.len_utf8() } else { break }
+    }
+    let mut e = col;
+    while let Some(c) = line[e..].chars().next() {
+        if part(c) { e += c.len_utf8() } else { break }
+    }
+    let word = &line[s..e];
+    let bare = word.trim_start_matches('\\');
+    if bare.is_empty()
+        || bare.starts_with(|c: char| c.is_ascii_digit())
+        || bare.ends_with('\\')
+        || !line[e..].trim_start().starts_with('(')
+    {
+        return None;
+    }
+    let before = line[..s].trim_end();
+    if before.chars().last().is_some_and(|c| is_name(c) || matches!(c, '>' | ':' | '$' | '\\')) {
+        // `->name(`, `::name(`, or a keyword/word right before (`new X(`,
+        // `function f(`), none of which is a plain function call.
+        return None;
+    }
+    const KEYWORDS: &[&str] = &["function", "fn", "new", "if", "while", "for", "foreach", "switch", "match", "catch", "array", "list", "isset", "unset", "empty", "exit", "die", "print", "echo", "return", "and", "or", "use", "elseif"];
+    if KEYWORDS.contains(&bare.to_ascii_lowercase().as_str()) {
+        return None;
+    }
+    Some(bare)
+}
+
+/// Markdown for a global function from index symbols: the one function named
+/// `name`, looked up as `namespace\name` first, then global. Several distinct
+/// definitions at the deciding level give None.
+pub fn function_help(
+    name: &str,
+    namespace: &str,
+    symbols: &[lapce_rpc::proxy::PhpIndexSymbol],
+) -> Option<String> {
+    let at = |q: &str| {
+        let mut hits = symbols
+            .iter()
+            .filter(|s| s.kind == "function" && s.qualified.eq_ignore_ascii_case(q))
+            .collect::<Vec<_>>();
+        hits.sort_by_key(|s| (s.path.clone(), s.byte));
+        hits.dedup_by(|a, b| a.path == b.path && a.byte == b.byte);
+        hits
+    };
+    let mut hits = Vec::new();
+    if !name.contains('\\') && !namespace.is_empty() {
+        hits = at(&format!("{}\\{name}", namespace.trim_matches('\\')));
+    }
+    if hits.is_empty() {
+        hits = at(name);
+    }
+    let [s] = hits.as_slice() else {
+        return None;
+    };
+    let sig = s
+        .attributes
+        .iter()
+        .find_map(|a| a.strip_prefix("php:sig:"))
+        .map(|sig| format!("\n\n```php\nfunction {}{sig}\n```", s.name))
+        .unwrap_or_default();
+    Some(format!("**function** `{}`{sig}\n\n{}:{}", s.qualified, s.path.display(), s.line + 1))
+}
+
 /// `(property, member)` when `col` is on `member` in `$this->property->member`
 /// (or `?->`). Exactly one property hop on `$this`; deeper chains and other
 /// receivers give None.
@@ -261,6 +337,55 @@ pub fn help(text: &str, line: &str, col: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn function_call_names() {
+        let at = |line: &str, needle: &str| super::function_call_at(line, line.find(needle).unwrap() + 1).map(str::to_owned);
+        assert_eq!(at("  $x = helper($a);", "helper").as_deref(), Some("helper"));
+        assert_eq!(at("\\App\\helper ($a)", "helper").as_deref(), Some("App\\helper"));
+        assert_eq!(at("return a(1) + b(2);", "b(").as_deref(), Some("b"));
+        for (line, needle) in [
+            ("$x->helper($a);", "helper"),
+            ("A::helper($a);", "helper"),
+            ("new Helper($a);", "Helper"),
+            ("function helper($a) {}", "helper"),
+            ("$f = fn($a) => $a;", "fn"),
+            ("if ($a) {}", "if"),
+            ("$helper($a);", "helper"),
+            ("helper;", "helper"),
+        ] {
+            assert_eq!(at(line, needle), None, "{line}");
+        }
+    }
+    #[test]
+    fn function_help_prefers_namespace_and_needs_one_definition() {
+        let sym = |q: &str, path: &str, sig: Option<&str>| lapce_rpc::proxy::PhpIndexSymbol {
+            path: path.into(),
+            name: q.rsplit('\\').next().unwrap().into(),
+            qualified: q.into(),
+            kind: "function".into(),
+            namespace: String::new(),
+            container: None,
+            visibility: None,
+            is_static: false,
+            alias: None,
+            target: None,
+            attributes: sig.map(|s| format!("php:sig:{s}")).into_iter().collect(),
+            byte: 0,
+            end: 1,
+            line: 6,
+            column: 0,
+        };
+        let all = [sym("helper", "g.php", Some("(int $a): Foo")), sym("App\\helper", "n.php", Some("(): Bar"))];
+        let md = super::function_help("helper", "App", &all).unwrap();
+        assert!(md.contains("function helper(): Bar") && md.contains("n.php:7") && !md.contains("Foo"), "{md}");
+        let md = super::function_help("helper", "Other", &all).unwrap();
+        assert!(md.contains("function helper(int $a): Foo"), "{md}");
+        let md = super::function_help("helper", "", &[sym("helper", "g.php", None)]).unwrap();
+        assert!(!md.contains("```"), "{md}");
+        assert!(super::function_help("helper", "", &[sym("helper", "a.php", None), sym("helper", "b.php", None)]).is_none());
+        assert!(super::function_help("nope", "", &all).is_none());
+    }
+
     #[test]
     fn index_help_matches_the_exact_name_and_labels_bindings() {
         let sym = |name: &str, attrs: &[&str]| lapce_rpc::proxy::PhpIndexSymbol {
