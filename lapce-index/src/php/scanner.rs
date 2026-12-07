@@ -390,6 +390,7 @@ pub fn scan_laravel(
         super::laravel::enrich_listeners(tree.root_node(), source, &mut scanner.out, cancel);
     }
     super::property_types::enrich(tree.root_node(), source, &mut scanner.out, cancel);
+    super::return_types::enrich(tree.root_node(), source, &mut scanner.out, cancel);
     super::phpdoc_members::enrich(
         tree.root_node(),
         source,
