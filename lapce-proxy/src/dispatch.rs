@@ -470,6 +470,8 @@ impl ProxyHandler for Dispatcher {
                 container,
                 receiver_property,
                 resolve_concrete,
+                receiver_function,
+                receiver_namespace,
                 static_only,
                 allow_nonpublic,
                 limit,
@@ -479,6 +481,16 @@ impl ProxyHandler for Dispatcher {
                 std::thread::spawn(move || {
                     let (state, symbols) = index
                         .map(|index| {
+                            if let Some(function) = receiver_function.as_deref() {
+                                return index.completion_query_function(
+                                    function,
+                                    &receiver_namespace,
+                                    &token,
+                                    &kinds,
+                                    static_only,
+                                    limit,
+                                );
+                            }
                             if let (Some(property), Some(class)) =
                                 (receiver_property.as_deref(), container.as_deref())
                             {

@@ -130,6 +130,14 @@ pub enum ProxyRequest {
         /// container binding (hover) instead of the declared type.
         #[serde(default)]
         resolve_concrete: bool,
+        /// `name(...)->` receiver: the proxy resolves the declared single-class
+        /// return type of that global function, looked up in
+        /// `receiver_namespace` first, then the global namespace. Unresolved
+        /// gives the normal state and no candidates.
+        #[serde(default)]
+        receiver_function: Option<String>,
+        #[serde(default)]
+        receiver_namespace: String,
         static_only: Option<bool>,
         allow_nonpublic: bool,
         limit: usize,
