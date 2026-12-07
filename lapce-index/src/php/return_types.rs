@@ -3,8 +3,8 @@
 //! A function whose
 //! declared return type is a single class gets the attribute
 //! `php:return:<FQCN>`. Unions, intersections, builtin types, `self`,
-//! `static`, `void` and missing return types record nothing. Docblock
-//! `@return` is not read here. Methods are not covered. No source execution.
+//! `static`, `void` and missing return types record nothing; without a declared
+//! type a docblock `@return` naming one class is used. Methods are not covered. No source execution.
 use super::{
     laravel::resolve,
     scanner::{FileSymbols, Kind},
@@ -56,7 +56,18 @@ pub fn enrich(root: Node, s: &str, out: &mut FileSymbols, cancel: &AtomicBool) {
                                 && !text.contains(['|', '&', '(', ' ', '?'])
                                 && !BUILTIN.contains(&text.to_ascii_lowercase().as_str())
                         });
-                    if let Some(text) = single {
+                    // A declared type wins. Without one, a docblock `@return`
+                    // naming a single class is used (never a union, array,
+                    // template name, conditional or builtin).
+                    let documented = if ret.is_none() {
+                        n.prev_named_sibling()
+                            .filter(|p| p.kind() == "comment")
+                            .and_then(|p| s.get(p.byte_range()))
+                            .and_then(doc_return_class)
+                    } else {
+                        None
+                    };
+                    if let Some(text) = single.or(documented) {
                         let ns = out.symbols[i].namespace.clone();
                         let class = resolve(text, &ns, &out.symbols);
                         out.symbols[i].attributes.push(format!("{RETURN_ATTRIBUTE}{class}"));
@@ -68,6 +79,46 @@ pub fn enrich(root: Node, s: &str, out: &mut FileSymbols, cancel: &AtomicBool) {
         let mut c = n.walk();
         pending.extend(n.named_children(&mut c));
     }
+}
+
+/// The class named by the first `@return` of a `/** */` docblock, as written.
+/// `Foo`, `\\App\\Foo`, `?Foo` and `Foo<int, Bar>` (generic arguments dropped)
+/// qualify. Unions, intersections, arrays (`Foo[]`), conditionals, builtin and
+/// self/static names, and names declared by `@template` in the same docblock
+/// give None.
+fn doc_return_class(comment: &str) -> Option<&str> {
+    if !comment.starts_with("/**") {
+        return None;
+    }
+    let tag = comment.find("@return")?;
+    let rest = comment[tag + 7..].trim_start();
+    // `@returns` and other tags starting with the same letters are not it.
+    if comment[tag + 7..].starts_with(|c: char| c.is_alphanumeric()) {
+        return None;
+    }
+    let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+    let mut ty = &rest[..end];
+    // Generic arguments may contain spaces; only the head matters.
+    if let Some(lt) = ty.find('<') {
+        ty = &ty[..lt];
+    } else if rest[end..].trim_start().starts_with('<') {
+        return None;
+    }
+    let ty = ty.trim_start_matches('?');
+    if ty.is_empty()
+        || !ty.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '\\'))
+        || ty.starts_with(|c: char| c.is_ascii_digit())
+        || BUILTIN.contains(&ty.to_ascii_lowercase().as_str())
+    {
+        return None;
+    }
+    let templated = comment.match_indices("@template").any(|(i, _)| {
+        comment[i + 9..]
+            .split_whitespace()
+            .next()
+            .is_some_and(|name| name == ty)
+    });
+    (!templated).then_some(ty)
 }
 
 /// `(params): Return` with whitespace collapsed, or None when the parameter
@@ -148,5 +199,21 @@ mod tests {
         // Methods get no signature attribute.
         let out = scan(&format!("{HEAD}class C {{ public function m(int $a) {{}} }}"));
         assert!(out.symbols.iter().all(|s| !s.attributes.iter().any(|a| a.starts_with(SIGNATURE_ATTRIBUTE))));
+    }
+    #[test]
+    fn docblock_return_is_a_fallback_for_single_classes_only() {
+        let out = scan(&format!(
+            "{HEAD}/** @return UserRepo */ function a() {{}}\n/** @return \\Other\\Thing */ function b() {{}}\n/** @return ?Mail */ function c() {{}}\n/** @return Collection<int, UserRepo> */ function d() {{}}\n/** @return UserRepo|null */ function e() {{}}\n/** @return UserRepo[] */ function f() {{}}\n/** @return string */ function g() {{}}\n/** @return ($x is null ? A : B) */ function h($x) {{}}\n/**\n * @template T\n * @return T\n */ function i() {{}}\n/** @return UserRepo */ function j(): Mail {{}}\n/* @return UserRepo */ function k() {{}}\n/** @returns UserRepo */ function l() {{}}\nif (! function_exists('w')) {{\n    /** @return UserRepo */\n    function w() {{}}\n}}"
+        ));
+        assert_eq!(returns(&out, "a"), ["App\\Repo\\UserRepo"]);
+        assert_eq!(returns(&out, "b"), ["Other\\Thing"]);
+        assert_eq!(returns(&out, "c"), ["App\\Contracts\\Mailer"]);
+        assert_eq!(returns(&out, "d"), ["App\\Support\\Collection"]);
+        assert_eq!(returns(&out, "w"), ["App\\Repo\\UserRepo"]);
+        // A declared type wins over the docblock.
+        assert_eq!(returns(&out, "j"), ["App\\Contracts\\Mailer"]);
+        for n in ["e", "f", "g", "h", "i", "k", "l"] {
+            assert!(returns(&out, n).is_empty(), "{n}");
+        }
     }
 }
