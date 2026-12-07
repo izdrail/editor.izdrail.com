@@ -619,6 +619,19 @@ pub fn handle_plugin_server_message(
     }
 }
 
+/// True the first time it is called for a plugin in this process.
+fn first_deprecation_warning(volt_id: &VoltID) -> bool {
+    use std::sync::{Mutex as StdMutex, OnceLock};
+    static WARNED: OnceLock<StdMutex<std::collections::HashSet<VoltID>>> =
+        OnceLock::new();
+    let set = WARNED.get_or_init(Default::default);
+    match set.lock() {
+        Ok(mut set) => set.insert(volt_id.clone()),
+        // A poisoned lock must not turn a log line into a panic.
+        Err(_) => true,
+    }
+}
+
 /// JSON-RPC response to a plugin's request. `-32603` (internal error) when the
 /// host dropped the responder without answering.
 fn host_response(
@@ -1144,14 +1157,19 @@ impl PluginHostHandler {
         match method.as_str() {
             // TODO: remove this after the next release and once we convert all the existing plugins to use the request.
             StartLspServer::METHOD => {
-                self.core_rpc.log(
-                    lapce_rpc::core::LogLevel::Warn,
-                    format!(
-                        "[{}] Usage of startLspServer as a notification is deprecated.",
-                        self.volt_display_name
-                    ),
-                    Some(format!("lapce_proxy::plugin::psp::{}::{}::StartLspServer", self.volt_id.author, self.volt_id.name)),
-                );
+                // Still supported for plugins that have not moved to the
+                // request form. Tell the user once per plugin, not on every
+                // start.
+                if first_deprecation_warning(&self.volt_id) {
+                    self.core_rpc.log(
+                        lapce_rpc::core::LogLevel::Warn,
+                        format!(
+                            "[{}] Usage of startLspServer as a notification is deprecated. Plugin authors should send it as a request.",
+                            self.volt_display_name
+                        ),
+                        Some(format!("lapce_proxy::plugin::psp::{}::{}::StartLspServer", self.volt_id.author, self.volt_id.name)),
+                    );
+                }
 
                 let params: StartLspServerParams =
                     serde_json::from_value(serde_json::to_value(params)?)?;
@@ -1526,6 +1544,15 @@ mod host_response_tests {
         s.send_null();
         s.send_err(1, "x");
         s.send(1);
+    }
+
+    #[test]
+    fn deprecation_warning_is_once_per_plugin() {
+        let a = VoltID { author: "a".into(), name: "dep-test-1".into() };
+        let b = VoltID { author: "a".into(), name: "dep-test-2".into() };
+        assert!(first_deprecation_warning(&a));
+        assert!(!first_deprecation_warning(&a));
+        assert!(first_deprecation_warning(&b));
     }
 
     #[test]
