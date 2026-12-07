@@ -226,6 +226,47 @@ pub fn collect_call_receiver(prefix: &str) -> bool {
 /// plain receiver already parsed, empty for any call or chain. Runs after
 /// `owner` was set from `receiver`, and only touches a request whose owner is
 /// still None.
+/// What a go-to-definition on `member` resolves its owner from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MemberReceiver {
+    /// `$this->property->member`
+    Property(String),
+    /// `name(...)->member` for a global function other than `collect`
+    Function(String),
+    /// `collect(...)->member`
+    Class(String),
+}
+/// `(receiver, member)` when `col` is on the member name of `$this->p->m`,
+/// `fn(...)->m` or `collect(...)->m`. Exactly the shapes completion and hover
+/// accept, so they cannot disagree; anything else is None.
+pub fn call_member_at(line: &str, col: usize) -> Option<(MemberReceiver, String)> {
+    if let Some((property, member)) = crate::php_this_hover::property_member_at(line, col) {
+        return Some((MemberReceiver::Property(property.to_owned()), member.to_owned()));
+    }
+    let mut col = col.min(line.len());
+    while !line.is_char_boundary(col) {
+        col -= 1;
+    }
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut s = col;
+    while let Some(c) = line[..s].chars().next_back() {
+        if is_name(c) { s -= c.len_utf8() } else { break }
+    }
+    let mut e = col;
+    while let Some(c) = line[e..].chars().next() {
+        if is_name(c) { e += c.len_utf8() } else { break }
+    }
+    if s >= e || line[s..].starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let name = single_call_receiver(&line[..s])?;
+    let receiver = if name.eq_ignore_ascii_case("collect") {
+        MemberReceiver::Class(COLLECTION_CLASS.to_owned())
+    } else {
+        MemberReceiver::Function(name)
+    };
+    Some((receiver, line[s..e].to_owned()))
+}
 pub fn apply_call_receiver(
     request: &mut Request,
     prefix: &str,
@@ -779,6 +820,32 @@ mod property_receiver_tests {
         // Only the server's Collection member. The editor merges local members
         // for `owner` (now Collection), not for the enclosing class.
         assert_eq!(labels, ["filter"]);
+    }
+    #[test]
+    fn go_to_member_shapes() {
+        let at = |line: &str, needle: &str| call_member_at(line, line.find(needle).unwrap() + 1);
+        assert_eq!(
+            at("  return $this->repo->find($id);", "find"),
+            Some((MemberReceiver::Property("repo".into()), "find".into()))
+        );
+        assert_eq!(
+            at("$x = helper($a, 'b')->go();", "go"),
+            Some((MemberReceiver::Function("helper".into()), "go".into()))
+        );
+        assert_eq!(
+            at("collect($a)?->filter(fn($v) => $v);", "filter"),
+            Some((MemberReceiver::Class(COLLECTION_CLASS.into()), "filter".into()))
+        );
+        for (line, needle) in [
+            ("$x->helper()->go();", "go"),
+            ("helper($a)->map(fn($v) => $v)->go();", "go"),
+            ("$this->a->b->go();", "go"),
+            ("helper()->", "helper"),
+            ("foo(1)->1;", "1"),
+            ("$y->go();", "go"),
+        ] {
+            assert_eq!(at(line, needle), None, "{line}");
+        }
     }
     #[test]
     fn single_call_names() {
