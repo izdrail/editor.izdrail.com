@@ -272,7 +272,7 @@ impl Plugin {
     fn initialize(&mut self) {
         let workspace = self.host.workspace.clone();
         let configurations = self.configurations.as_ref().map(unflatten_map);
-        let root_uri = workspace.map(|p| Url::from_directory_path(p).unwrap());
+        let root_uri = workspace.and_then(super::lsp::root_uri_of);
         let server_rpc = self.host.server_rpc.clone();
         self.host.server_rpc.server_request_async(
             Initialize::METHOD,
@@ -533,13 +533,25 @@ pub fn start_volt(
     thread::spawn(move || {
         let mut exist_id = None;
         {
-            let instance = linker.instantiate(&mut store, &module).unwrap();
-            let handle_rpc = instance
+            let instance = match linker.instantiate(&mut store, &module) {
+                Ok(instance) => instance,
+                Err(err) => {
+                    tracing::error!("plugin failed to instantiate: {err:?}");
+                    return;
+                }
+            };
+            let handle_rpc = match instance
                 .get_func(&mut store, "handle_rpc")
-                .ok_or_else(|| anyhow!("can't convet to function"))
-                .unwrap()
-                .typed::<(), ()>(&mut store)
-                .unwrap();
+                .ok_or_else(|| "plugin does not export handle_rpc".to_string())
+                .and_then(|f| {
+                    f.typed::<(), ()>(&mut store).map_err(|e| e.to_string())
+                }) {
+                Ok(f) => f,
+                Err(err) => {
+                    tracing::error!("plugin has no usable handle_rpc: {err:?}");
+                    return;
+                }
+            };
             for msg in io_rx {
                 if msg
                     .get_method()

@@ -196,3 +196,40 @@ mod motion {
         }
     }
 }
+
+mod stale_selection {
+    use super::*;
+    use crate::{editor::EditType, selection::Selection};
+
+    /// Regression: "end byte index 28 is out of bounds for string of length 5"
+    /// (lapce-xi-rope rope.rs:257) came from an edit whose selection was
+    /// stale (past the end of the current text).
+    #[test]
+    fn caret_past_end_inserts_at_end_without_panic() {
+        let mut b = Buffer::new("hello");
+        b.edit(&[(Selection::caret(28), "!")], EditType::InsertChars);
+        assert_eq!(b.to_string(), "hello!");
+    }
+
+    #[test]
+    fn region_past_end_replaces_to_end() {
+        let mut b = Buffer::new("hello");
+        b.edit(&[(Selection::region(2, 99), "y")], EditType::Other);
+        assert_eq!(b.to_string(), "hey");
+    }
+
+    #[test]
+    fn edit_on_empty_document_with_stale_selection() {
+        let mut b = Buffer::new("");
+        b.edit(&[(Selection::region(3, 9), "a")], EditType::Other);
+        assert_eq!(b.to_string(), "a");
+    }
+
+    #[test]
+    fn multibyte_offset_inside_a_codepoint_is_moved_back() {
+        // "é" is two bytes; offset 1 is inside it.
+        let mut b = Buffer::new("é!");
+        b.edit(&[(Selection::caret(1), "x")], EditType::InsertChars);
+        assert_eq!(b.to_string(), "xé!");
+    }
+}

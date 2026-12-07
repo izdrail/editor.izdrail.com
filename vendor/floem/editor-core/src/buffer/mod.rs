@@ -292,7 +292,13 @@ impl Buffer {
             let (selection, content) = edit.borrow();
             let rope = Rope::from(content);
             for region in selection.as_ref().regions() {
-                interval_rope.push((region.min(), region.max(), rope.clone()));
+                // Selections can be stale (cursor from before a reload or a
+                // shorter document). The delta builder does not bounds-check,
+                // and `apply_edit` would then index past the rope.
+                let len = self.text.len();
+                let start = clamp_to_boundary(&self.text, region.min().min(len));
+                let end = clamp_to_boundary(&self.text, region.max().min(len));
+                interval_rope.push((start, end, rope.clone()));
             }
         }
         interval_rope.sort_by(|a, b| {
@@ -359,7 +365,8 @@ impl Buffer {
         self.rev_counter += 1;
 
         let (iv, newlen) = delta.summary();
-        let old_logical_end_line = self.text.line_of_offset(iv.end) + 1;
+        let old_logical_end_line =
+            self.text.line_of_offset(iv.end.min(self.text.len())) + 1;
         let old_text = self.text.clone();
 
         self.revs.push(new_rev);
@@ -367,10 +374,12 @@ impl Buffer {
         self.tombstones = new_tombstones;
         self.deletes_from_union = new_deletes_from_union;
 
-        let logical_start_line = self.text.line_of_offset(iv.start);
-        let new_logical_end_line = self.text.line_of_offset(iv.start + newlen) + 1;
-        let old_hard_count = old_logical_end_line - logical_start_line;
-        let new_hard_count = new_logical_end_line - logical_start_line;
+        let new_len = self.text.len();
+        let logical_start_line = self.text.line_of_offset(iv.start.min(new_len));
+        let new_logical_end_line =
+            self.text.line_of_offset((iv.start + newlen).min(new_len)) + 1;
+        let old_hard_count = old_logical_end_line.saturating_sub(logical_start_line);
+        let new_hard_count = new_logical_end_line.saturating_sub(logical_start_line);
 
         InvalLines {
             start_line: logical_start_line,
@@ -785,3 +794,8 @@ impl<'a, N: NodeInfo> Iterator for InsertsValueIter<'a, N> {
 
 #[cfg(test)]
 mod test;
+
+/// Largest codepoint boundary at or before `offset` (which must be <= len).
+fn clamp_to_boundary(text: &Rope, offset: usize) -> usize {
+    text.at_or_prev_codepoint_boundary(offset).unwrap_or(offset)
+}
