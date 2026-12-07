@@ -555,47 +555,56 @@ pub fn handle_plugin_server_message(
 ) -> Option<JsonRpc> {
     match JsonRpc::parse(message) {
         Ok(value @ JsonRpc::Request(_)) => {
+            let (Some(id), Some(method)) = (value.get_id(), value.get_method())
+            else {
+                tracing::warn!("[{from}] request without id or method ignored");
+                return None;
+            };
             let (tx, rx) = crossbeam_channel::bounded(1);
-            let id = value.get_id().unwrap();
             let rpc = PluginServerRpc::HostRequest {
                 id: id.clone(),
-                method: value.get_method().unwrap().to_string(),
-                params: value.get_params().unwrap(),
+                method: method.to_string(),
+                // A request may legally carry no params.
+                params: value.get_params().unwrap_or(Params::None(())),
                 resp: ResponseSender::new(tx),
             };
             server_rpc.handle_rpc(rpc);
-            let result = rx.recv().unwrap();
-            let resp = match result {
-                Ok(v) => JsonRpc::success(id, &v),
-                Err(e) => JsonRpc::error(
-                    id,
-                    jsonrpc_lite::Error {
-                        code: e.code,
-                        message: e.message,
-                        data: None,
-                    },
-                ),
-            };
-            Some(resp)
+            // The responder is dropped unanswered when the host handler has
+            // stopped (plugin terminated or shut down), when a spawned LSP
+            // died before replying, or when the handler thread ended. The
+            // plugin gets an error instead of this thread panicking.
+            Some(host_response(id, rx.recv(), from))
         }
         Ok(value @ JsonRpc::Notification(_)) => {
+            let Some(method) = value.get_method() else {
+                tracing::warn!("[{from}] notification without method ignored");
+                return None;
+            };
             let rpc = PluginServerRpc::HostNotification {
-                method: value.get_method().unwrap().to_string(),
-                params: value.get_params().unwrap(),
+                method: method.to_string(),
+                params: value.get_params().unwrap_or(Params::None(())),
                 from: from.to_string(),
             };
             server_rpc.handle_rpc(rpc);
             None
         }
         Ok(value @ JsonRpc::Success(_)) => {
-            let result = value.get_result().unwrap().clone();
-            server_rpc.handle_server_response(value.get_id().unwrap(), Ok(result));
+            let (Some(id), Some(result)) = (value.get_id(), value.get_result())
+            else {
+                tracing::warn!("[{from}] success response without id or result ignored");
+                return None;
+            };
+            server_rpc.handle_server_response(id, Ok(result.clone()));
             None
         }
         Ok(value @ JsonRpc::Error(_)) => {
-            let error = value.get_error().unwrap();
+            let (Some(id), Some(error)) = (value.get_id(), value.get_error())
+            else {
+                tracing::warn!("[{from}] error response without id or error ignored");
+                return None;
+            };
             server_rpc.handle_server_response(
-                value.get_id().unwrap(),
+                id,
                 Err(RpcError {
                     code: error.code,
                     message: error.message.clone(),
@@ -606,6 +615,37 @@ pub fn handle_plugin_server_message(
         Err(err) => {
             eprintln!("parse error {err} message {message}");
             None
+        }
+    }
+}
+
+/// JSON-RPC response to a plugin's request. `-32603` (internal error) when the
+/// host dropped the responder without answering.
+fn host_response(
+    id: Id,
+    result: Result<Result<Value, RpcError>, crossbeam_channel::RecvError>,
+    from: &str,
+) -> JsonRpc {
+    match result {
+        Ok(Ok(v)) => JsonRpc::success(id, &v),
+        Ok(Err(e)) => JsonRpc::error(
+            id,
+            jsonrpc_lite::Error {
+                code: e.code,
+                message: e.message,
+                data: None,
+            },
+        ),
+        Err(_) => {
+            tracing::warn!("[{from}] host dropped a request without answering it");
+            JsonRpc::error(
+                id,
+                jsonrpc_lite::Error {
+                    code: -32603,
+                    message: "host stopped before answering".to_string(),
+                    data: None,
+                },
+            )
         }
     }
 }
@@ -1001,10 +1041,11 @@ impl PluginHostHandler {
 
                 let spawned_by = self.server_rpc.plugin_id;
                 let plugin_id = PluginId::next();
+                let failed = resp.clone();
                 self.spawned_lsp
                     .insert(plugin_id, SpawnedLspInfo { resp: Some(resp) });
                 thread::spawn(move || {
-                    if let Err(err) = LspClient::start(
+                    let result = LspClient::start(
                         catalog_rpc,
                         params.document_selector,
                         workspace,
@@ -1016,8 +1057,15 @@ impl PluginHostHandler {
                         params.server_uri,
                         params.server_args,
                         params.options,
-                    ) {
+                    );
+                    if let Err(err) = result {
                         tracing::error!("{:?}", err);
+                        // Answer the plugin's pending startLspServer request
+                        // so it does not wait forever on a failed init.
+                        failed.send_err(
+                            -32603,
+                            format!("failed to start lsp: {err}"),
+                        );
                     }
                 });
             }
@@ -1436,5 +1484,53 @@ fn semantic_tokens_legend(
         SemanticTokensServerCapabilities::SemanticTokensRegistrationOptions(
             options,
         ) => &options.semantic_tokens_options.legend,
+    }
+}
+
+#[cfg(test)]
+mod host_response_tests {
+    use super::*;
+
+    fn err_of(rpc: &JsonRpc) -> (i64, String) {
+        let e = rpc.get_error().expect("error response");
+        (e.code, e.message.clone())
+    }
+
+    #[test]
+    fn dropped_responder_gives_internal_error_not_panic() {
+        let (tx, rx) = crossbeam_channel::bounded::<Result<Value, RpcError>>(1);
+        drop(tx);
+        let rpc = host_response(Id::Num(7), rx.recv(), "test");
+        assert_eq!(rpc.get_id(), Some(Id::Num(7)));
+        assert_eq!(err_of(&rpc).0, -32603);
+    }
+
+    #[test]
+    fn answered_request_passes_through() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        ResponseSender::new(tx).send(42);
+        let rpc = host_response(Id::Num(1), rx.recv(), "test");
+        assert_eq!(rpc.get_result(), Some(&serde_json::json!(42)));
+
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        ResponseSender::new(tx).send_err(5, "nope");
+        let rpc = host_response(Id::Num(2), rx.recv(), "test");
+        assert_eq!(err_of(&rpc), (5, "nope".to_string()));
+    }
+
+    #[test]
+    fn send_on_closed_channel_does_not_panic() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        drop(rx);
+        let s = ResponseSender::new(tx);
+        s.send_null();
+        s.send_err(1, "x");
+        s.send(1);
+    }
+
+    #[test]
+    fn request_without_params_has_none_params() {
+        let rpc = JsonRpc::request(Id::Num(3), "m");
+        assert_eq!(rpc.get_params().unwrap_or(Params::None(())), Params::None(()));
     }
 }
