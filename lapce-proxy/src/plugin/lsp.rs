@@ -8,7 +8,7 @@ use std::{
     thread,
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use jsonrpc_lite::{Id, Params};
 use lapce_core::meta;
 use lapce_rpc::{
@@ -186,7 +186,13 @@ impl LspClient {
     ) -> Result<Self> {
         let server = match server_uri.scheme() {
             "file" => {
-                let path = server_uri.to_file_path().map_err(|_| anyhow!(""))?;
+                let path = server_uri.to_file_path().map_err(|_| {
+                    anyhow!("language server uri {server_uri} is not a valid file path")
+                })?;
+                // A missing binary is a per-plugin problem (never installed,
+                // failed download, removed). Say so, with the path, instead of
+                // surfacing a bare "No such file or directory".
+                check_server_binary(&path, &volt_display_name)?;
                 #[cfg(unix)]
                 if let Err(err) = std::process::Command::new("chmod")
                     .arg("+x")
@@ -195,16 +201,31 @@ impl LspClient {
                 {
                     tracing::error!("{:?}", err);
                 }
-                path.to_str().ok_or_else(|| anyhow!(""))?.to_string()
+                path.to_str()
+                    .ok_or_else(|| {
+                        anyhow!("language server path {path:?} is not valid UTF-8")
+                    })?
+                    .to_string()
             }
             "urn" => server_uri.path().to_string(),
             _ => return Err(anyhow!("uri not supported")),
         };
 
-        let mut process = Self::process(workspace.as_ref(), &server, &args)?;
-        let stdin = process.stdin.take().unwrap();
-        let stdout = process.stdout.take().unwrap();
-        let stderr = process.stderr.take().unwrap();
+        let mut process = Self::process(workspace.as_ref(), &server, &args)
+            .with_context(|| {
+                format!(
+                    "[{volt_display_name}] failed to start language server {server:?}"
+                )
+            })?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (process.stdin.take(), process.stdout.take(), process.stderr.take())
+        else {
+            let _ = process.kill();
+            let _ = process.wait();
+            return Err(anyhow!(
+                "[{volt_display_name}] language server {server:?} has no piped stdio"
+            ));
+        };
 
         let mut writer = Box::new(BufWriter::new(stdin));
         let (io_tx, io_rx) = crossbeam_channel::unbounded();
@@ -359,10 +380,7 @@ impl LspClient {
     }
 
     fn initialize(&mut self) {
-        let root_uri = self
-            .workspace
-            .clone()
-            .map(|p| Url::from_directory_path(p).unwrap());
+        let root_uri = self.workspace.clone().and_then(root_uri_of);
         tracing::debug!("initialization_options {:?}", self.options);
         #[allow(deprecated)]
         let params = InitializeParams {
@@ -393,8 +411,20 @@ impl LspClient {
             false,
         ) {
             Ok(value) => {
-                let result: InitializeResult =
-                    serde_json::from_value(value).unwrap();
+                let result: InitializeResult = match serde_json::from_value(value)
+                {
+                    Ok(result) => result,
+                    Err(err) => {
+                        // Failed init: stop the server, do not panic.
+                        tracing::error!(
+                            "[{}] invalid initialize result: {err}",
+                            self.server_rpc.volt_id
+                        );
+                        self.server_rpc.shutdown();
+                        self.shutdown();
+                        return;
+                    }
+                };
                 self.host.server_capabilities = result.capabilities;
                 self.server_rpc.server_notification(
                     Initialized::METHOD,
@@ -457,6 +487,31 @@ impl LspClient {
             .stderr(Stdio::piped())
             .spawn()?;
         Ok(child)
+    }
+}
+
+/// Workspace root as a `file://` directory URL. `None` (instead of a panic)
+/// when the path is not absolute.
+pub(crate) fn root_uri_of(path: PathBuf) -> Option<Url> {
+    match Url::from_directory_path(&path) {
+        Ok(url) => Some(url),
+        Err(()) => {
+            tracing::warn!("workspace path {path:?} is not absolute, no root uri");
+            None
+        }
+    }
+}
+
+fn check_server_binary(path: &std::path::Path, plugin: &str) -> Result<()> {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => Ok(()),
+        Ok(_) => Err(anyhow!(
+            "[{plugin}] language server {path:?} is not a file"
+        )),
+        Err(err) => Err(anyhow!(
+            "[{plugin}] language server {path:?} is not available ({err}); \
+             the plugin may not have downloaded or installed it"
+        )),
     }
 }
 
@@ -553,5 +608,44 @@ pub fn get_change_for_sync_kind(
         }
         TextDocumentSyncKind::INCREMENTAL => Some(vec![content_change.clone()]),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod robustness_tests {
+    use super::*;
+
+    #[test]
+    fn missing_server_binary_names_path_and_plugin() {
+        let p = std::env::temp_dir().join("lapce-test-definitely-missing-lsp");
+        let err = check_server_binary(&p, "TS / JS").unwrap_err().to_string();
+        assert!(err.contains("TS / JS"), "{err}");
+        assert!(err.contains("lapce-test-definitely-missing-lsp"), "{err}");
+    }
+
+    #[test]
+    fn directory_is_not_a_server_binary() {
+        let err = check_server_binary(&std::env::temp_dir(), "x").unwrap_err();
+        assert!(err.to_string().contains("not a file"));
+    }
+
+    #[test]
+    fn existing_file_passes() {
+        let p = std::env::temp_dir().join(format!("lapce-lsp-test-{}", std::process::id()));
+        std::fs::write(&p, b"x").unwrap();
+        assert!(check_server_binary(&p, "x").is_ok());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn relative_workspace_gives_none_not_panic() {
+        assert!(root_uri_of(PathBuf::from("relative/dir")).is_none());
+        assert!(root_uri_of(std::env::temp_dir()).is_some());
+    }
+
+    #[test]
+    fn spawn_of_missing_program_is_an_error() {
+        let r = LspClient::process(None, "/definitely/not/a/real/program", &[]);
+        assert!(r.is_err());
     }
 }
