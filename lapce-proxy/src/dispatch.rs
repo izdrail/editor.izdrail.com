@@ -192,9 +192,26 @@ impl ProxyHandler for Dispatcher {
                 // Every keystroke cancels the in-flight suggestion, but
                 // cooperatively: the worker keeps its model warm.
                 self.ai.soft_cancel();
-                let buffer = self.buffers.get_mut(&path).unwrap();
+                let Some(buffer) = self.buffers.get_mut(&path) else {
+                    tracing::warn!(
+                        "update for unopened buffer {} rev {rev} dropped",
+                        path.display()
+                    );
+                    return;
+                };
                 let old_text = buffer.rope.clone();
-                buffer.update(&delta, rev);
+                // A refused update (stale rev or a delta built for other
+                // text) leaves the buffer as it was, so nothing downstream may
+                // be told about it: plugins would convert the delta's offsets
+                // against text it was not built for.
+                if buffer.update(&delta, rev).is_none() {
+                    tracing::warn!(
+                        "update for {} rev {rev} refused (buffer rev {}), not forwarded",
+                        path.display(),
+                        buffer.rev
+                    );
+                    return;
+                }
                 if let Some(lsp) = &self.lsp {
                     lsp.send(crate::lsp::Job::Sync(buffer.clone()));
                 }
