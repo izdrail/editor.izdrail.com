@@ -264,6 +264,11 @@ pub fn index_help(name: &str, symbols: &[lapce_rpc::proxy::PhpIndexSymbol]) -> O
         .find_map(|a| a.strip_prefix("php:via-binding:"))
         .map(|b| format!("\n\nvia binding: {}", b.replace('>', " -> ")))
         .unwrap_or_default();
+    let via = if s.attributes.iter().any(|a| a == "php:via-constructor") {
+        format!("{via}\n\ntype inferred from constructor injection")
+    } else {
+        via
+    };
     Some(format!(
         "**{what}{vis}{stat} {}** `{owner}::{}`{via}\n\n{}:{}",
         s.kind,
@@ -412,6 +417,9 @@ mod tests {
         assert!(!md.contains("via binding"));
         let md = super::index_help("find", &[sym("find", &["php:via-binding:App\\Repo>App\\SqlRepo"])]).unwrap();
         assert!(md.contains("via binding: App\\Repo -> App\\SqlRepo"), "{md}");
+        assert!(!md.contains("constructor injection"));
+        let md = super::index_help("find", &[sym("find", &["php:via-constructor"])]).unwrap();
+        assert!(md.contains("type inferred from constructor injection"), "{md}");
     }
 
     #[test]
