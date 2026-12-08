@@ -31,6 +31,9 @@ struct Owner {
 /// Attribute added to hover results whose type came from a container binding:
 /// `php:via-binding:<declared>><concrete>`.
 pub const VIA_BINDING: &str = "php:via-binding:";
+/// Attribute added to hover results whose property type was inferred from a
+/// typed constructor parameter assigned to `$this->x` (not a declared property).
+pub const VIA_CONSTRUCTOR: &str = "php:via-constructor";
 /// Result of [`Manager::property_owner`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PropertyOwner {
@@ -39,6 +42,9 @@ pub struct PropertyOwner {
     /// The concrete class from a single container binding, else `declared`
     /// (go-to, hover).
     pub resolved: String,
+    /// True when the property type was inferred from constructor injection
+    /// (`$this->x = $x`), so the property itself is not declared in the class.
+    pub injected: bool,
 }
 impl Drop for Owner {
     fn drop(&mut self) {
@@ -273,6 +279,7 @@ impl Manager {
         let mut frontier = VecDeque::from([(class.to_owned(), 0usize)]);
         let mut seen = HashSet::new();
         let mut declared: Option<&String> = None;
+        let mut injected = false;
         while let Some((owner, depth)) = frontier.pop_front() {
             if depth > 32 || !seen.insert(owner.to_lowercase()) {
                 continue;
@@ -289,6 +296,20 @@ impl Manager {
                 0 => {}
                 1 => {
                     declared = types.into_iter().next();
+                    // Provenance: every declaring symbol at this level that
+                    // carries the type came from constructor injection.
+                    injected = props
+                        .iter()
+                        .filter(|s| {
+                            s.container.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&owner))
+                                && (depth == 0 || s.visibility.as_deref() != Some("private"))
+                                && s.related.first().is_some()
+                        })
+                        .all(|s| {
+                            s.attributes
+                                .iter()
+                                .any(|a| a == lapce_index::php::property_types::CONSTRUCTOR_INJECTED_ATTRIBUTE)
+                        });
                     break;
                 }
                 _ => return None,
@@ -311,7 +332,7 @@ impl Manager {
         } else {
             declared.clone()
         };
-        Some(PropertyOwner { declared, resolved })
+        Some(PropertyOwner { declared, resolved, injected })
     }
     /// Declared single-class return type of the global function `name`, looked
     /// up as `namespace\name` first, then `name` (PHP's fallback). Case-
@@ -400,6 +421,13 @@ impl Manager {
                     let mark = format!("{VIA_BINDING}{}>{}", owner.declared, owner.resolved);
                     for s in &mut symbols {
                         s.attributes.push(mark.clone());
+                    }
+                }
+                // Constructor-injected properties are inferred, not declared:
+                // say so, so hover does not present the type as written.
+                if owner.injected {
+                    for s in &mut symbols {
+                        s.attributes.push(VIA_CONSTRUCTOR.to_string());
                     }
                 }
                 (state, symbols)
@@ -1264,7 +1292,7 @@ mod tests {
         ]);
         // One binding: the concrete class.
         let owner = |c: &str, p: &str| manager.property_owner(c, p);
-        let both = |d: &str, r: &str| Some(PropertyOwner { declared: d.into(), resolved: r.into() });
+        let both = |d: &str, r: &str| Some(PropertyOwner { declared: d.into(), resolved: r.into(), injected: false });
         assert_eq!(owner("App\\C", "$pay"), both("App\\Contracts\\Pay", "App\\Stripe"));
         // Two different bindings: stay on the declared type.
         assert_eq!(owner("App\\C", "$repo"), both("App\\Repo", "App\\Repo"));
@@ -1274,6 +1302,27 @@ mod tests {
         // same property read on the declaring class itself is.
         assert_eq!(owner("App\\C", "$secret"), None);
         assert_eq!(owner("App\\B", "$secret"), both("App\\Hidden", "App\\Hidden"));
+        // A constructor-injected property is flagged; a declared one is not.
+        manager.0.snapshot.lock().unwrap().files.insert(
+            root.join("I.php"),
+            FileSymbols {
+                malformed: false,
+                symbols: vec![
+                    sym("App\\I", Kind::Class, None, &[], None),
+                    {
+                        let mut s = sym("App\\I::$svc", Kind::Property, Some("App\\I"), &["App\\Svc"], None);
+                        s.attributes = vec![lapce_index::php::property_types::CONSTRUCTOR_INJECTED_ATTRIBUTE.into()];
+                        s
+                    },
+                    sym("App\\I::$decl", Kind::Property, Some("App\\I"), &["App\\Svc"], None),
+                ],
+            },
+        );
+        assert_eq!(
+            owner("App\\I", "$svc"),
+            Some(PropertyOwner { declared: "App\\Svc".into(), resolved: "App\\Svc".into(), injected: true })
+        );
+        assert_eq!(owner("App\\I", "$decl"), both("App\\Svc", "App\\Svc"));
         // Static properties are skipped.
         assert_eq!(owner("App\\C", "$shared"), None);
         // Untyped and unknown properties.
