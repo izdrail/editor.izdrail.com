@@ -129,11 +129,54 @@ pub struct Progress {
     pub cancelled: bool,
     pub warnings: Vec<String>,
 }
+/// Sorted lowercase name and qualified-name keys over the hot snapshot, so a
+/// prefix query is a binary search plus the matches, not a scan (and a
+/// lowercase allocation) of every symbol. Rebuilt whenever the snapshot is.
+#[derive(Default)]
+struct PrefixIndex {
+    /// (lowercase key, file ordinal, symbol ordinal), sorted by key.
+    keys: Vec<(String, u32, u32)>,
+}
+impl PrefixIndex {
+    fn build(hot: &BTreeMap<PathBuf, FileSymbols>) -> Self {
+        let mut keys = Vec::new();
+        for (file, f) in hot.values().enumerate() {
+            for (sym, s) in f.symbols.iter().enumerate() {
+                if s.kind.index_only() {
+                    continue;
+                }
+                let (file, sym) = (file as u32, sym as u32);
+                let name = s.name.to_lowercase();
+                if s.qualified.eq_ignore_ascii_case(&name) {
+                    keys.push((name, file, sym));
+                } else {
+                    keys.push((s.qualified.to_lowercase(), file, sym));
+                    keys.push((name, file, sym));
+                }
+            }
+        }
+        keys.sort_unstable();
+        Self { keys }
+    }
+    /// (file ordinal, symbol ordinal) of every symbol with a key starting
+    /// with `prefix` (already lowercase), in file then symbol order, once each.
+    fn matches(&self, prefix: &str) -> Vec<(u32, u32)> {
+        let start = self.keys.partition_point(|(k, _, _)| k.as_str() < prefix);
+        let mut found: Vec<(u32, u32)> = self.keys[start..]
+            .iter()
+            .take_while(|(k, _, _)| k.starts_with(prefix))
+            .map(|(_, f, s)| (*f, *s))
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+}
 pub struct Engine {
     pub index: ProjectIndex,
     cache: Cache,
     cache_path: PathBuf,
-    hot: Mutex<BTreeMap<PathBuf, FileSymbols>>,
+    hot: Mutex<(BTreeMap<PathBuf, FileSymbols>, PrefixIndex)>,
     manifest_valid: bool,
     cache_sha256: String,
     manifest_failed_for: Option<String>,
@@ -284,6 +327,12 @@ fn collect(
 fn is_dirty(dirty: &BTreeSet<PathBuf>, path: &Path) -> bool {
     !dirty.is_empty() && path.ancestors().any(|a| dirty.contains(a))
 }
+fn with_index(
+    hot: BTreeMap<PathBuf, FileSymbols>,
+) -> (BTreeMap<PathBuf, FileSymbols>, PrefixIndex) {
+    let index = PrefixIndex::build(&hot);
+    (hot, index)
+}
 /// Live symbol snapshot for a cache: the per-file symbols plus the derived
 /// project-level Laravel roles (never written back to the sidecar).
 fn derive_hot(cache: &Cache) -> BTreeMap<PathBuf, FileSymbols> {
@@ -338,7 +387,7 @@ impl Engine {
             Some(manifest.version == 1 && manifest.cache_sha256 == cache_sha256)
         })()
         .unwrap_or(false);
-        let hot = Mutex::new(derive_hot(&cache));
+        let hot = Mutex::new(with_index(derive_hot(&cache)));
         Ok(Self {
             index,
             cache,
@@ -349,27 +398,33 @@ impl Engine {
             manifest_failed_for: None,
         })
     }
+    /// Symbols whose name or qualified name starts with `prefix`
+    /// (case-insensitive), index-only kinds excluded, file then symbol order,
+    /// at most `limit` (capped at 1000).
     pub fn symbols(&self, prefix: &str, limit: usize) -> Vec<(PathBuf, Symbol)> {
         let prefix = prefix.to_lowercase();
-        self.hot
-            .lock()
-            .unwrap()
-            .iter()
-            .flat_map(|(p, f)| {
-                f.symbols
-                    .iter()
-                    .filter(|s| {
-                        !s.kind.index_only()
-                            && s.name.to_lowercase().starts_with(&prefix)
-                            || s.qualified.to_lowercase().starts_with(&prefix)
-                    })
-                    .map(move |s| (p.clone(), s.clone()))
-            })
-            .take(limit.min(1000))
-            .collect()
+        let hot = self.hot.lock().unwrap();
+        let (files, index) = &*hot;
+        let mut out = Vec::new();
+        // Matches come sorted by file ordinal, so one forward walk of the
+        // file map serves them all (no per-match lookup, no clone of misses).
+        let mut walk = files.iter().enumerate().peekable();
+        for (file, sym) in index.matches(&prefix).into_iter().take(limit.min(1000)) {
+            while walk.next_if(|(n, _)| (*n as u32) < file).is_some() {}
+            let Some((n, (path, f))) = walk.peek() else {
+                break;
+            };
+            if *n as u32 != file {
+                continue;
+            }
+            if let Some(s) = f.symbols.get(sym as usize) {
+                out.push(((*path).clone(), s.clone()));
+            }
+        }
+        out
     }
     pub fn snapshot(&self) -> BTreeMap<PathBuf, FileSymbols> {
-        self.hot.lock().unwrap().clone()
+        self.hot.lock().unwrap().0.clone()
     }
     pub fn reconcile(
         &mut self,
@@ -598,7 +653,7 @@ impl Engine {
             self.index.rollback()?;
             return Err(error);
         }
-        *self.hot.lock().unwrap() = derive_hot(&next);
+        *self.hot.lock().unwrap() = with_index(derive_hot(&next));
         self.cache = next;
         // Tantivy already committed. Keep the live snapshot consistent even
         // if cache persistence fails; pending marker forces recovery on reopen.
@@ -1154,6 +1209,90 @@ mod tests {
             .unwrap();
         assert_eq!(progress.reused, 1);
         assert!(dir.join("indexed-files-v1.json").is_file());
+    }
+    fn sym(name: &str, qualified: &str, kind: scanner::Kind) -> scanner::Symbol {
+        scanner::Symbol {
+            name: name.into(),
+            qualified: qualified.into(),
+            kind,
+            namespace: String::new(),
+            container: None,
+            visibility: None,
+            is_static: false,
+            alias: None,
+            target: None,
+            attributes: vec![],
+            related: vec![],
+            byte: 0,
+            end: 1,
+            line: 0,
+            column: 0,
+        }
+    }
+    fn hot_of(
+        files: Vec<(&str, Vec<scanner::Symbol>)>,
+    ) -> BTreeMap<PathBuf, FileSymbols> {
+        files
+            .into_iter()
+            .map(|(p, symbols)| {
+                (PathBuf::from(p), FileSymbols { symbols, malformed: false })
+            })
+            .collect()
+    }
+    #[test]
+    fn prefix_index_matches_name_and_qualified_case_insensitively_once() {
+        use scanner::Kind::*;
+        let hot = hot_of(vec![
+            ("a.php", vec![sym("Invoice", "App\\Invoice", Class), sym("Item", "Item", Class)]),
+            ("b.php", vec![sym("paid", "App\\Invoice::paid", Method)]),
+        ]);
+        let ix = PrefixIndex::build(&hot);
+        // By name.
+        assert_eq!(ix.matches("inv"), vec![(0, 0)]);
+        // By qualified prefix; name == qualified (Item) is indexed once.
+        assert_eq!(ix.matches("app\\inv"), vec![(0, 0), (1, 0)]);
+        assert_eq!(ix.matches("item"), vec![(0, 1)]);
+        // A symbol matching by both name and qualified shows up once.
+        let both = hot_of(vec![("c.php", vec![sym("ab", "ab\\x", Class)])]);
+        assert_eq!(PrefixIndex::build(&both).matches("a"), vec![(0, 0)]);
+        // Empty prefix matches everything, no match gives nothing.
+        assert_eq!(ix.matches("").len(), 3);
+        assert!(ix.matches("zzz").is_empty());
+        assert!(PrefixIndex::build(&BTreeMap::new()).matches("a").is_empty());
+    }
+    #[test]
+    fn prefix_index_excludes_index_only_kinds_by_name_and_qualified() {
+        use scanner::Kind::*;
+        let hot = hot_of(vec![(
+            "p.php",
+            vec![
+                sym("Pay", "App\\Pay", Binding),
+                sym("Paid", "App\\Listeners\\Paid", Listener),
+                sym("Payment", "App\\Payment", Class),
+            ],
+        )]);
+        let ix = PrefixIndex::build(&hot);
+        assert_eq!(ix.matches("pay"), vec![(0, 2)]);
+        assert_eq!(ix.matches("app\\"), vec![(0, 2)]);
+    }
+    #[test]
+    fn engine_symbols_orders_by_file_then_symbol_and_honours_limit() {
+        use scanner::Kind::*;
+        let hot = hot_of(vec![
+            ("a.php", vec![sym("Zed", "Zed", Class), sym("Alpha", "Alpha", Class)]),
+            ("b.php", vec![sym("Alps", "Alps", Class)]),
+            ("c.php", vec![sym("Alpine", "Alpine", Class)]),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = Engine::open(&dir.path().join("index")).unwrap();
+        *e.hot.lock().unwrap() = with_index(hot);
+        let names: Vec<String> =
+            e.symbols("AL", 10).into_iter().map(|(_, s)| s.name).collect();
+        assert_eq!(names, ["Alpha", "Alps", "Alpine"]);
+        let limited = e.symbols("al", 2);
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[1].0, PathBuf::from("b.php"));
+        assert!(e.symbols("none", 5).is_empty());
     }
     #[test]
     fn is_dirty_matches_starts_with_semantics() {
