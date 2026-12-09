@@ -395,6 +395,9 @@ pub struct EditorData {
     pub diff_editor_id: RwSignal<Option<(EditorTabId, DiffEditorId)>>,
     pub confirmed: RwSignal<bool>,
     pub snippet: RwSignal<Option<SnippetIndex>>,
+    /// Linked copies of repeated snippet indices (`$1` used twice). Only
+    /// meaningful while `snippet` is Some; see `sync_snippet_mirrors`.
+    pub snippet_mirrors: RwSignal<SnippetIndex>,
     projection_highlights: RwSignal<Option<ProjectionHighlights>>,
     projection_highlight_active: RwSignal<bool>,
     pub inline_find: RwSignal<Option<InlineFindDirection>>,
@@ -518,6 +521,31 @@ pub(crate) fn snippet_origin(word_start: usize, edit_start: usize) -> usize {
     word_start.min(edit_start)
 }
 
+/// Ranges of mirrors whose text differs from the active stop `(start, end)`,
+/// plus that text. Mirrors that overlap the stop or lie outside `all` are
+/// skipped. Pure, so the linking rule is unit-testable.
+pub(crate) fn plan_mirror_edits(
+    all: &str,
+    tab: usize,
+    (start, end): (usize, usize),
+    mirrors: &[(usize, (usize, usize))],
+) -> (String, Vec<(usize, usize)>) {
+    let Some(text) = all.get(start..end) else {
+        return (String::new(), Vec::new());
+    };
+    let mut edits = Vec::new();
+    for (n, (a, b)) in mirrors {
+        if *n != tab || a > b || *a < end && *b > start {
+            continue;
+        }
+        match all.get(*a..*b) {
+            Some(current) if current != text => edits.push((*a, *b)),
+            _ => {}
+        }
+    }
+    (text.to_owned(), edits)
+}
+
 /// Clamp snippet tab stops to a buffer of `len` bytes.
 pub(crate) fn clamp_snippet_tabs(
     tabs: Vec<(usize, (usize, usize))>,
@@ -536,6 +564,23 @@ mod completion_word_start_tests {
 
     fn php() -> Option<&'static Path> {
         Some(Path::new("probe.php"))
+    }
+
+    #[test]
+    fn mirrors_copy_the_active_stop_and_skip_equal_or_other_tabs() {
+        use super::plan_mirror_edits;
+        // "ab" is the active $1 at 0..2; "x" at 3..4 and "ab" at 5..7 mirror it.
+        let all = "ab x ab y";
+        let mirrors = [(1, (3, 4)), (1, (5, 7)), (2, (8, 9))];
+        let (text, edits) = plan_mirror_edits(all, 1, (0, 2), &mirrors);
+        assert_eq!(text, "ab");
+        assert_eq!(edits, vec![(3, 4)]);
+        // Empty active stop clears differing mirrors.
+        let (text, edits) = plan_mirror_edits("  x", 1, (0, 0), &[(1, (2, 3))]);
+        assert_eq!((text.as_str(), edits), ("", vec![(2, 3)]));
+        // Out-of-range or non-char-boundary ranges are ignored, not panics.
+        assert!(plan_mirror_edits("é", 1, (0, 1), &[]).1.is_empty());
+        assert!(plan_mirror_edits("ab", 1, (0, 1), &[(1, (5, 9))]).1.is_empty());
     }
 
     #[test]
@@ -712,6 +757,7 @@ impl EditorData {
             diff_editor_id: cx.create_rw_signal(diff_editor_id),
             confirmed,
             snippet: cx.create_rw_signal(None),
+            snippet_mirrors: cx.create_rw_signal(Vec::new()),
             projection_highlights: cx.create_rw_signal(None),
             projection_highlight_active: cx.create_rw_signal(false),
             inline_find: cx.create_rw_signal(None),
@@ -1023,6 +1069,9 @@ impl EditorData {
         }
 
         self.apply_deltas(&deltas);
+        if !deltas.is_empty() {
+            self.sync_snippet_mirrors();
+        }
         if let EditCommand::NormalMode = cmd {
             self.snippet.set(None);
             self.quit_on_screen_find();
@@ -5332,7 +5381,9 @@ impl EditorData {
         // Safety net: tab stops must stay inside the new text, or the next
         // paint asks the rope for an offset past its end.
         let new_len = self.doc().buffer.with_untracked(|b| b.len());
-        let snippet_tabs = clamp_snippet_tabs(snippet.stops(offset).0, new_len);
+        let (stops, mirrors) = snippet.stops(offset);
+        let snippet_tabs = clamp_snippet_tabs(stops, new_len);
+        let mirrors = clamp_snippet_tabs(mirrors, new_len);
 
         let doc = self.doc();
         if snippet_tabs.is_empty() {
@@ -5358,7 +5409,13 @@ impl EditorData {
         });
         self.cursor().set(cursor);
         self.apply_deltas(&[(b_text, delta, inval_lines)]);
+        let fresh = self.snippet.with_untracked(|s| s.is_none());
         self.add_snippet_placeholders(snippet_tabs);
+        // Mirrors are tracked only for a snippet that starts a session. A
+        // snippet nested in a live one could reuse its tab numbers.
+        let active = self.snippet.with_untracked(|s| s.is_some());
+        self.snippet_mirrors
+            .set(if fresh && active { mirrors } else { Vec::new() });
         Ok(())
     }
 
@@ -5460,6 +5517,13 @@ impl EditorData {
 
     fn update_snippet_offset(&self, delta: &RopeDelta) {
         if self.snippet.with_untracked(|s| s.is_some()) {
+            self.snippet_mirrors.update(|mirrors| {
+                let mut transformer = Transformer::new(delta);
+                for (_, (start, end)) in mirrors.iter_mut() {
+                    *start = transformer.transform(*start, false);
+                    *end = transformer.transform(*end, true);
+                }
+            });
             self.snippet.update(|snippet| {
                 let mut transformer = Transformer::new(delta);
                 *snippet = Some(
@@ -5480,6 +5544,58 @@ impl EditorData {
                 );
             });
         }
+    }
+
+    /// Linked placeholders: after the user edits the active stop, copy its text
+    /// into every mirror of the same index. Called only from user edit paths,
+    /// never from `apply_deltas`, so the mirror edit cannot re-enter itself.
+    fn sync_snippet_mirrors(&self) {
+        if self.snippet.with_untracked(|s| s.is_none()) {
+            if self.snippet_mirrors.with_untracked(|m| !m.is_empty()) {
+                self.snippet_mirrors.set(Vec::new());
+            }
+            return;
+        }
+        let mirrors = self.snippet_mirrors.get_untracked();
+        if mirrors.is_empty() {
+            return;
+        }
+        let offset = self.cursor().with_untracked(|c| c.offset());
+        let active = self.snippet.with_untracked(|s| {
+            s.as_ref().and_then(|stops| {
+                stops
+                    .iter()
+                    .find(|(tab, (a, b))| *tab != 0 && *a <= offset && offset <= *b)
+                    .copied()
+            })
+        });
+        let Some((tab, (start, end))) = active else {
+            return;
+        };
+        let doc = self.doc();
+        let (text, edits) = doc.buffer.with_untracked(|buffer| {
+            let all = buffer.slice_to_cow(0..buffer.len()).to_string();
+            plan_mirror_edits(&all, tab, (start, end), &mirrors)
+        });
+        let edits = edits
+            .into_iter()
+            .map(|(a, b)| {
+                let mut sel = Selection::new();
+                sel.add_region(lapce_core::selection::SelRegion::new(a, b, None));
+                sel
+            })
+            .collect::<Vec<_>>();
+        if edits.is_empty() {
+            return;
+        }
+        let selection = doc
+            .buffer
+            .with_untracked(|buffer| self.cursor().get_untracked().edit_selection(buffer));
+        let pairs = edits
+            .iter()
+            .map(|sel| (sel, text.as_str()))
+            .collect::<Vec<_>>();
+        self.do_edit(&selection, &pairs);
     }
 
     fn do_go_to_location(
@@ -7849,6 +7965,9 @@ impl KeyPressFocus for EditorData {
                 );
 
                 self.apply_deltas(&deltas);
+                if !deltas.is_empty() {
+                    self.sync_snippet_mirrors();
+                }
                 self.update_signature_help(c);
             } else if let Some(direction) = self.inline_find.get_untracked() {
                 self.inline_find(direction.clone(), c);
