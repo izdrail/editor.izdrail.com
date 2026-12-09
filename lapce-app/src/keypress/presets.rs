@@ -150,6 +150,32 @@ mod tests {
     }
 
     #[test]
+    fn phpstorm_preset_binds_the_jetbrains_navigation_and_assist_keys() {
+        let (_, commands) = loaded("phpstorm", false).finalize();
+        for (key, command) in [
+            ("alt+enter", "show_code_actions"),
+            ("ctrl+w", "select_next_syntax_item"),
+            ("ctrl+shift+w", "select_previous_syntax_item"),
+            ("ctrl+b", "goto_definition"),
+            ("ctrl+alt+left", "jump_location_backward"),
+            ("ctrl+alt+right", "jump_location_forward"),
+            ("ctrl+alt+o", "organize_php_imports"),
+            ("ctrl+alt+shift+n", "palette.workspace_symbol"),
+            ("ctrl+shift+j", "join_lines"),
+            ("ctrl+q", "show_hover"),
+            ("ctrl+p", "get_signature"),
+            ("ctrl+alt+enter", "new_line_above"),
+        ] {
+            assert!(
+                commands[command]
+                    .iter()
+                    .any(|map| map.key == KeyMapPress::parse(key)),
+                "phpstorm: {command}"
+            );
+        }
+    }
+
+    #[test]
     fn every_preset_has_fn_free_navigation_and_editing() {
         for name in NAMES.iter().copied().filter(|name| *name != "lapce") {
             let (_, commands) = loaded(name, false).finalize();
