@@ -162,6 +162,21 @@ fn parse(
     cancelled(cancel)?;
     tree.ok_or_else(|| Error::Parse("PHP parse returned no tree".into()))
 }
+/// True when `text` has no PHP open tag (`<?php`, `<?=` or `<?`), so the mixed
+/// HTML grammar would treat the whole file as inline text. Such files (snippets,
+/// includes, test fixtures) parse with the PHP-only grammar instead.
+pub fn is_tagless(text: &Rope) -> bool {
+    let mut prev_lt = false;
+    for chunk in text.iter_chunks(..) {
+        for b in chunk.bytes() {
+            if prev_lt && b == b'?' {
+                return false;
+            }
+            prev_lt = b == b'<';
+        }
+    }
+    true
+}
 impl Document {
     pub fn new(
         text: Rope,
@@ -182,6 +197,9 @@ impl Document {
     }
     pub fn text(&self) -> &Rope {
         &self.text
+    }
+    pub fn is_php_only(&self) -> bool {
+        self.php_only
     }
     pub fn index(&self) -> &RegionIndex {
         &self.index
@@ -1651,5 +1669,24 @@ mod completion_gate_tests {
             resolve_completion_name("User", &scope.namespace, &scope.imports),
             "Vendor\\User"
         );
+    }
+}
+
+#[cfg(test)]
+mod tagless_tests {
+    use super::*;
+    #[test]
+    fn tagless_detection() {
+        assert!(is_tagless(&Rope::from("class A {}\n$a < $b;")));
+        assert!(!is_tagless(&Rope::from("<?php class A {}")));
+        assert!(!is_tagless(&Rope::from("<html><?= $x ?>")));
+        assert!(is_tagless(&Rope::from("")));
+    }
+    #[test]
+    fn tagless_file_gets_pure_php_grammar() {
+        let text = Rope::from("function f(int $a): int { return $a; }\n");
+        let cancel = AtomicUsize::new(0);
+        let doc = Document::new_context(text.clone(), is_tagless(&text), &cancel).unwrap();
+        assert!(doc.is_php_only());
     }
 }
