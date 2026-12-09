@@ -5332,7 +5332,7 @@ impl EditorData {
         // Safety net: tab stops must stay inside the new text, or the next
         // paint asks the rope for an offset past its end.
         let new_len = self.doc().buffer.with_untracked(|b| b.len());
-        let snippet_tabs = clamp_snippet_tabs(snippet.tabs(offset), new_len);
+        let snippet_tabs = clamp_snippet_tabs(snippet.stops(offset).0, new_len);
 
         let doc = self.doc();
         if snippet_tabs.is_empty() {

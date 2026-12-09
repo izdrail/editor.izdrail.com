@@ -253,6 +253,29 @@ impl Snippet {
         Self::elements_tabs(&self.elements, pos)
     }
 
+    /// Tab stops in traversal order: by index ascending, `$0` last (LSP and
+    /// TextMate order, not document order). A repeated index is a linked
+    /// placeholder; only its first occurrence is a stop. The other ranges are
+    /// returned as mirrors of that index. Mirrors are not edited live yet.
+    pub fn stops(
+        &self,
+        pos: usize,
+    ) -> (Vec<(usize, (usize, usize))>, Vec<(usize, (usize, usize))>) {
+        let mut tabs = self.tabs(pos);
+        tabs.sort_by_key(|(n, _)| (*n == 0, *n));
+        let mut seen = std::collections::HashSet::new();
+        let mut stops = Vec::new();
+        let mut mirrors = Vec::new();
+        for tab in tabs {
+            if seen.insert(tab.0) {
+                stops.push(tab);
+            } else {
+                mirrors.push(tab);
+            }
+        }
+        (stops, mirrors)
+    }
+
     pub fn elements_tabs(
         elements: &[SnippetElement],
         start: usize,
@@ -304,6 +327,24 @@ mod tests {
         let parsed = Snippet::from_str("render(${1:template})$0").unwrap();
         assert_eq!(parsed.text(), "render(template)");
         assert_eq!(parsed.tabs(0), vec![(1, (7, 15)), (0, (16, 16))]);
+    }
+
+    #[test]
+    fn stops_follow_index_order_with_zero_last_and_split_off_mirrors() {
+        let parsed = Snippet::from_str("${2:b} ${1:a} $0 $1 ${2:b}").unwrap();
+        let (stops, mirrors) = parsed.stops(0);
+        assert_eq!(
+            stops.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
+            vec![1, 2, 0]
+        );
+        // Document-order first occurrence of each index is the stop.
+        assert_eq!(stops[0].1, (2, 3));
+        assert_eq!(stops[1].1, (0, 1));
+        assert_eq!(mirrors.len(), 2);
+        assert!(mirrors.iter().all(|(n, _)| *n == 1 || *n == 2));
+        let (plain, none) = Snippet::from_str("a $1 b $0").unwrap().stops(0);
+        assert_eq!(plain.len(), 2);
+        assert!(none.is_empty());
     }
 
     #[test]
