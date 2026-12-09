@@ -220,8 +220,9 @@ fn trim_vendor(symbols: &mut FileSymbols) {
     });
 }
 /// Serialise the cache within `cap`. Tier 1 trims vendor symbols; tier 2 drops
-/// vendor members and keeps vendor types and functions. Project symbols are
-/// never dropped; if they alone exceed `cap` the pass fails as before.
+/// vendor members and keeps vendor types and functions; tier 3 drops all vendor
+/// symbols. Each tier adds a warning. Project symbols are never dropped; if they
+/// alone exceed `cap` the pass fails as before.
 fn fit_sidecar(
     next: &mut Cache,
     vendor: &Path,
@@ -249,6 +250,21 @@ fn fit_sidecar(
         }
         warnings.push(format!(
             "Vendor members omitted: the symbol sidecar exceeded {} MiB",
+            cap >> 20
+        ));
+        bytes = serde_json::to_vec(&*next).map_err(std::io::Error::other)?;
+    }
+    if bytes.len() > cap {
+        // Tier 3: vendor types and functions go too, so a huge vendor tree
+        // never makes the whole pass fail. Project symbols are untouched; the
+        // language server still resolves vendor classes.
+        for (path, file) in next.files.iter_mut() {
+            if is_vendor(vendor, path) {
+                file.symbols.symbols.clear();
+            }
+        }
+        warnings.push(format!(
+            "Vendor symbols omitted: the symbol sidecar still exceeded {} MiB",
             cap >> 20
         ));
         bytes = serde_json::to_vec(&*next).map_err(std::io::Error::other)?;
@@ -1474,6 +1490,49 @@ mod tests {
             fit_sidecar(&mut engine.cache.clone(), &vendor, 1, &mut Vec::new())
                 .unwrap_err();
         assert!(error.to_string().contains("project files alone"));
+    }
+    #[test]
+    fn oversized_sidecar_drops_all_vendor_symbols_before_failing_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = vendor_fixture(temp.path());
+        let mut engine = Engine::open(&temp.path().join("index")).unwrap();
+        engine
+            .reconcile(&root, &BTreeSet::new(), &AtomicBool::new(false))
+            .unwrap();
+        let vendor = root.join("vendor").canonicalize().unwrap();
+        // Size with every vendor symbol gone = the smallest sidecar tier 3 can
+        // produce. A cap one byte above it is reachable only through tier 3.
+        let mut bare = engine.cache.clone();
+        for (path, file) in bare.files.iter_mut() {
+            if is_vendor(&vendor, path) {
+                file.symbols.symbols.clear();
+            }
+        }
+        let floor = serde_json::to_vec(&bare).unwrap().len();
+        let mut cache = engine.cache.clone();
+        let mut warnings = Vec::new();
+        let bytes = fit_sidecar(&mut cache, &vendor, floor + 1, &mut warnings)
+            .expect("tier 3 makes it fit");
+        assert!(bytes.len() <= floor + 1);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[1].contains("Vendor symbols omitted"));
+        for (path, file) in &cache.files {
+            if is_vendor(&vendor, path) {
+                assert!(file.symbols.symbols.is_empty(), "{path:?}");
+            }
+        }
+        let own = cache
+            .files
+            .iter()
+            .find(|(p, _)| p.ends_with("Own.php"))
+            .unwrap()
+            .1;
+        assert!(own.symbols.symbols.iter().any(|s| s.name == "open0"));
+        // One byte below the floor: project alone does not fit, still an error.
+        assert!(
+            fit_sidecar(&mut engine.cache.clone(), &vendor, floor - 1, &mut Vec::new())
+                .is_err()
+        );
     }
     #[test]
     fn omitted_defaults_round_trip_and_old_caches_still_load() {
