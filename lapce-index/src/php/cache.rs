@@ -276,6 +276,14 @@ fn collect(
     }
     paths.into_inner().unwrap()
 }
+/// True when `path` is in `dirty` or lies under a path in it (a changed
+/// directory dirties its descendants). Looks up each ancestor of `path`
+/// instead of comparing against every dirty entry, so a large watcher batch
+/// no longer costs files x dirty comparisons. Same result as
+/// `dirty.iter().any(|d| path.starts_with(d))`.
+fn is_dirty(dirty: &BTreeSet<PathBuf>, path: &Path) -> bool {
+    !dirty.is_empty() && path.ancestors().any(|a| dirty.contains(a))
+}
 /// Live symbol snapshot for a cache: the per-file symbols plus the derived
 /// project-level Laravel roles (never written back to the sidecar).
 fn derive_hot(cache: &Cache) -> BTreeMap<PathBuf, FileSymbols> {
@@ -403,7 +411,7 @@ impl Engine {
             }
             let old = self.cache.files.get(&path);
             if !force
-                && !dirty.iter().any(|changed| path.starts_with(changed))
+                && !is_dirty(&dirty, &path)
                 && old.is_some_and(|f| f.size == size && f.modified == modified)
             {
                 next.files.insert(path, old.unwrap().clone());
@@ -1146,6 +1154,30 @@ mod tests {
             .unwrap();
         assert_eq!(progress.reused, 1);
         assert!(dir.join("indexed-files-v1.json").is_file());
+    }
+    #[test]
+    fn is_dirty_matches_starts_with_semantics() {
+        let dirty: BTreeSet<PathBuf> = ["/p/src/A.php", "/p/lib", "/p/x.y"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        let slow = |p: &Path| dirty.iter().any(|d| p.starts_with(d));
+        for p in [
+            "/p/src/A.php",
+            "/p/src/B.php",
+            "/p/src",
+            "/p/lib",
+            "/p/lib/sub/C.php",
+            "/p/library/C.php",
+            "/p/x.y",
+            "/p/x.yz",
+            "/p/x.y/z.php",
+            "/other",
+            "/",
+        ] {
+            assert_eq!(is_dirty(&dirty, Path::new(p)), slow(Path::new(p)), "{p}");
+        }
+        assert!(!is_dirty(&BTreeSet::new(), Path::new("/p/a.php")));
     }
     #[test]
     fn authoritative_write_failure_retains_marker_and_consistent_live_snapshot() {
