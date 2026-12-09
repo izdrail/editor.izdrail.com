@@ -101,3 +101,75 @@ key = "ctrl+f"
 command = "search"
 mode = "i"
 when = "editor_focus && !list_focus"
+
+[[keymaps]]
+key = "alt+enter"
+command = "show_code_actions"
+mode = "i"
+when = "editor_focus && !list_focus"
+
+[[keymaps]]
+key = "ctrl+w"
+command = "select_next_syntax_item"
+mode = "i"
+when = "editor_focus && !list_focus"
+
+[[keymaps]]
+key = "ctrl+shift+w"
+command = "select_previous_syntax_item"
+mode = "i"
+when = "editor_focus && !list_focus"
+
+[[keymaps]]
+key = "ctrl+b"
+command = "goto_definition"
+mode = "i"
+when = "editor_focus && !list_focus"
+
+[[keymaps]]
+key = "ctrl+alt+left"
+command = "jump_location_backward"
+mode = "i"
+when = "editor_focus && !list_focus"
+
+[[keymaps]]
+key = "ctrl+alt+right"
+command = "jump_location_forward"
+mode = "i"
+when = "editor_focus && !list_focus"
+
+[[keymaps]]
+key = "ctrl+alt+o"
+command = "organize_php_imports"
+mode = "i"
+when = "editor_focus && !list_focus"
+
+[[keymaps]]
+key = "ctrl+alt+shift+n"
+command = "palette.workspace_symbol"
+mode = "i"
+when = "editor_focus && !list_focus"
+
+[[keymaps]]
+key = "ctrl+shift+j"
+command = "join_lines"
+mode = "i"
+when = "editor_focus && !list_focus"
+
+[[keymaps]]
+key = "ctrl+q"
+command = "show_hover"
+mode = "i"
+when = "editor_focus && !list_focus"
+
+[[keymaps]]
+key = "ctrl+p"
+command = "get_signature"
+mode = "i"
+when = "editor_focus && !list_focus"
+
+[[keymaps]]
+key = "ctrl+alt+enter"
+command = "new_line_above"
+mode = "i"
+when = "editor_focus && !list_focus"
