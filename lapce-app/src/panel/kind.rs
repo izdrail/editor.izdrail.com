@@ -56,7 +56,7 @@ impl PanelKind {
             PanelKind::FileExplorer => PanelPosition::LeftTop,
             PanelKind::SourceControl => PanelPosition::LeftTop,
             PanelKind::Plugin => PanelPosition::LeftTop,
-            PanelKind::Chat => PanelPosition::RightTop,
+            PanelKind::Chat => PanelPosition::LeftBottom,
             PanelKind::Search => PanelPosition::BottomLeft,
             PanelKind::Problem => PanelPosition::BottomLeft,
             PanelKind::Debug => PanelPosition::LeftTop,

@@ -20,7 +20,7 @@ use crate::{
 
 pub type PanelOrder = im::HashMap<PanelPosition, im::Vector<PanelKind>>;
 
-pub fn default_panel_order() -> PanelOrder {
+pub fn default_panel_order(chat_on_left: bool) -> PanelOrder {
     let mut order = PanelOrder::new();
     order.insert(
         PanelPosition::LeftTop,
@@ -31,6 +31,9 @@ pub fn default_panel_order() -> PanelOrder {
             PanelKind::Debug,
         ],
     );
+    if chat_on_left {
+        order.insert(PanelPosition::LeftBottom, im::vector![PanelKind::Chat]);
+    }
     order.insert(
         PanelPosition::BottomLeft,
         im::vector![
@@ -44,23 +47,27 @@ pub fn default_panel_order() -> PanelOrder {
     );
     order.insert(
         PanelPosition::RightTop,
-        im::vector![PanelKind::DocumentSymbol, PanelKind::Chat,],
+        if chat_on_left {
+            im::vector![PanelKind::DocumentSymbol]
+        } else {
+            im::vector![PanelKind::DocumentSymbol, PanelKind::Chat]
+        },
     );
 
     order
 }
 
 /// Add panels that older saved layouts do not list. Shared by a fresh layout
-/// and by a restored one, so a restored workspace never opens a right
-/// container without the Chat panel in it.
-pub fn ensure_core_panels(panels: &mut PanelOrder) {
+/// and by a restored one.
+pub fn ensure_core_panels(panels: &mut PanelOrder, chat_on_left: bool) {
     restore_debug_panel(panels);
     // Phase-1 layouts omit the plugin panel too.
     if !panels.values().any(|items| items.contains(&PanelKind::Plugin)) {
         panels.entry(PanelPosition::LeftTop).or_default().push_back(PanelKind::Plugin);
     }
     if !panels.values().any(|items| items.contains(&PanelKind::Chat)) {
-        panels.entry(PanelPosition::RightTop).or_default().push_back(PanelKind::Chat);
+        let position = if chat_on_left { PanelPosition::LeftBottom } else { PanelPosition::RightTop };
+        panels.entry(position).or_default().push_back(PanelKind::Chat);
     }
 }
 
@@ -82,26 +89,29 @@ pub fn clamp_styles(
     }
 }
 
-/// Layouts saved before the right container defaulted to Chat carry
-/// active = 0, which is Document Symbol and draws blank without symbols.
-/// Move that default-looking state to Chat once on restore. A user who picked
-/// Document Symbol on purpose can switch back with its tab; the choice then
-/// persists as before (the migration only runs when index 0 is active and the
-/// order still lists Document Symbol first).
-pub fn prefer_chat_on_right(
+/// Move the old stock Chat placement to the lower left, leaving the upper
+/// explorer and explicitly customized panel orders alone. When restoring a
+/// workspace, transfer an open stock Chat panel without opening a hidden one.
+pub fn migrate_stock_chat(
+    panels: &mut PanelOrder,
     styles: &mut im::HashMap<PanelPosition, PanelStyle>,
-    panels: &PanelOrder,
 ) {
-    let Some(order) = panels.get(&PanelPosition::RightTop) else { return };
-    let Some(chat) = order.iter().position(|k| *k == PanelKind::Chat) else { return };
-    if order.front() != Some(&PanelKind::DocumentSymbol) {
+    let stock_right = im::vector![PanelKind::DocumentSymbol, PanelKind::Chat];
+    if panels.get(&PanelPosition::RightTop) != Some(&stock_right)
+        || panels.get(&PanelPosition::LeftBottom).is_some_and(|panels| !panels.is_empty())
+        || panels.get(&PanelPosition::LeftTop).and_then(|panels| panels.front()) != Some(&PanelKind::FileExplorer)
+    {
         return;
     }
-    if let Some(style) = styles.get_mut(&PanelPosition::RightTop) {
-        if style.active == 0 {
-            style.active = chat;
-        }
+    let move_open_chat = styles.get(&PanelPosition::RightTop)
+        .is_some_and(|style| style.shown && style.active == 1);
+    panels.insert(PanelPosition::RightTop, im::vector![PanelKind::DocumentSymbol]);
+    panels.insert(PanelPosition::LeftBottom, im::vector![PanelKind::Chat]);
+    if move_open_chat {
+        styles.entry(PanelPosition::LeftBottom).or_default().shown = true;
+        styles.entry(PanelPosition::RightTop).or_default().shown = false;
     }
+    clamp_styles(styles, panels);
 }
 
 // Persisted layouts from builds without debugging do not contain this panel.
@@ -173,9 +183,11 @@ impl PanelData {
         common: Rc<CommonData>,
     ) -> Self {
         let mut panels = panels;
-        ensure_core_panels(&mut panels);
-        let panels = cx.create_rw_signal(panels);
-
+        let config = common.config.get_untracked();
+        let ui = &config.ui;
+        let chat_on_left = ui.chat_on_left;
+        let reference = ui.reference_workspace;
+        ensure_core_panels(&mut panels, chat_on_left);
         let mut styles = im::HashMap::new();
         styles.insert(
             PanelPosition::LeftTop,
@@ -193,10 +205,17 @@ impl PanelData {
                 maximized: false,
             },
         );
+        let default_bottom = if reference {
+            panels.get(&PanelPosition::BottomLeft)
+                .and_then(|entries| entries.iter().position(|kind| *kind == PanelKind::Problem))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         styles.insert(
             PanelPosition::BottomLeft,
             PanelStyle {
-                active: 0,
+                active: default_bottom,
                 shown: true,
                 maximized: false,
             },
@@ -225,22 +244,17 @@ impl PanelData {
                 maximized: false,
             },
         );
-        // A fresh right container opens on Chat, not on its first tab.
-        let chat_index = panels.with_untracked(|panels| {
-            panels
-                .get(&PanelPosition::RightTop)
-                .and_then(|order| order.iter().position(|k| *k == PanelKind::Chat))
-        });
-        if let Some(index) = chat_index {
-            if let Some(style) = styles.get_mut(&PanelPosition::RightTop) {
-                style.active = index;
-            }
+        if chat_on_left {
+            migrate_stock_chat(&mut panels, &mut styles);
+        } else if let Some((index, PanelPosition::RightTop)) = PanelKind::Chat.position(&panels) {
+            styles.entry(PanelPosition::RightTop).or_default().active = index;
         }
+        let panels = cx.create_rw_signal(panels);
         let styles = cx.create_rw_signal(styles);
         let size = cx.create_rw_signal(PanelSize {
-            left: 250.0,
+            left: if reference { 200.0 } else { 250.0 },
             left_split: 0.5,
-            bottom: 300.0,
+            bottom: if reference { 158.0 } else { 300.0 },
             bottom_split: 0.5,
             right: 300.0,
             right_split: 0.5,
@@ -320,6 +334,13 @@ impl PanelData {
     ) -> Option<(usize, PanelPosition)> {
         self.panels
             .with_untracked(|panels| panel_position(panels, kind))
+    }
+
+    pub fn is_panel_visible_tracked(&self, kind: PanelKind) -> bool {
+        self.panels.with(|panels| panel_position(panels, &kind))
+            .is_some_and(|(index, position)| self.styles.with(|styles| {
+                styles.get(&position).is_some_and(|style| style.shown && style.active == index)
+            }))
     }
 
     pub fn is_panel_visible(&self, kind: &PanelKind) -> bool {
@@ -554,7 +575,7 @@ mod debug_panel_tests {
     #[test]
     fn debug_is_in_default_layout() {
         assert_eq!(
-            PanelKind::Debug.position(&default_panel_order()).unwrap().1,
+            PanelKind::Debug.position(&default_panel_order(true)).unwrap().1,
             PanelPosition::LeftTop
         );
     }
@@ -586,37 +607,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fresh_chat_dock_follows_the_layout_preference() {
+        assert_eq!(PanelKind::Chat.position(&default_panel_order(true)).unwrap().1, PanelPosition::LeftBottom);
+        assert_eq!(PanelKind::Chat.position(&default_panel_order(false)).unwrap().1, PanelPosition::RightTop);
+    }
+
+    #[test]
     fn restored_layout_without_chat_gets_chat_and_plugin() {
         let mut order = PanelOrder::new();
         order.insert(PanelPosition::LeftTop, im::vector![PanelKind::FileExplorer]);
         order.insert(PanelPosition::RightTop, im::vector![PanelKind::DocumentSymbol]);
-        ensure_core_panels(&mut order);
-        assert!(order[&PanelPosition::RightTop].contains(&PanelKind::Chat));
+        ensure_core_panels(&mut order, true);
+        assert!(order[&PanelPosition::LeftBottom].contains(&PanelKind::Chat));
         assert!(order[&PanelPosition::LeftTop].contains(&PanelKind::Plugin));
         // Idempotent: a second pass adds nothing.
         let before = order.clone();
-        ensure_core_panels(&mut order);
+        ensure_core_panels(&mut order, true);
         assert_eq!(order, before);
     }
 
     #[test]
-    fn old_default_right_tab_migrates_to_chat() {
-        let mut order = PanelOrder::new();
+    fn old_open_chat_moves_left_without_hiding_explorer() {
+        let mut order = default_panel_order(true);
+        order.remove(&PanelPosition::LeftBottom);
         order.insert(PanelPosition::RightTop, im::vector![PanelKind::DocumentSymbol, PanelKind::Chat]);
         let mut styles = im::HashMap::new();
-        styles.insert(PanelPosition::RightTop, PanelStyle { active: 0, shown: true, maximized: false });
-        prefer_chat_on_right(&mut styles, &order);
-        assert_eq!(styles[&PanelPosition::RightTop].active, 1);
-        // An explicit later choice (active already Chat or another index) is kept.
-        styles.get_mut(&PanelPosition::RightTop).unwrap().active = 1;
-        prefer_chat_on_right(&mut styles, &order);
-        assert_eq!(styles[&PanelPosition::RightTop].active, 1);
-        // A custom order that does not start with Document Symbol is untouched.
-        let mut custom = PanelOrder::new();
-        custom.insert(PanelPosition::RightTop, im::vector![PanelKind::Chat, PanelKind::DocumentSymbol]);
-        styles.get_mut(&PanelPosition::RightTop).unwrap().active = 0;
-        prefer_chat_on_right(&mut styles, &custom);
-        assert_eq!(styles[&PanelPosition::RightTop].active, 0);
+        styles.insert(PanelPosition::RightTop, PanelStyle { active: 1, shown: true, maximized: false });
+        styles.insert(PanelPosition::LeftTop, PanelStyle { active: 0, shown: true, maximized: false });
+        migrate_stock_chat(&mut order, &mut styles);
+        assert_eq!(order[&PanelPosition::LeftBottom], im::vector![PanelKind::Chat]);
+        assert_eq!(order[&PanelPosition::RightTop], im::vector![PanelKind::DocumentSymbol]);
+        assert!(styles[&PanelPosition::LeftBottom].shown);
+        assert!(styles[&PanelPosition::LeftTop].shown);
+        assert!(!styles[&PanelPosition::RightTop].shown);
+    }
+
+    #[test]
+    fn custom_chat_order_stays_put() {
+        let mut order = default_panel_order(true);
+        order.remove(&PanelPosition::LeftBottom);
+        order.insert(PanelPosition::RightTop, im::vector![PanelKind::Chat, PanelKind::DocumentSymbol]);
+        let initial = order.clone();
+        migrate_stock_chat(&mut order, &mut im::HashMap::new());
+        assert_eq!(order, initial);
     }
 
     #[test]

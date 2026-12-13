@@ -653,8 +653,18 @@ impl Buffer {
         (text, delta, inval_lines, cursor_before, cursor_after)
     }
 
+    /// Whether this buffer has an edit group before the current undo position.
+    pub fn can_undo(&self) -> bool {
+        self.cur_undo > 1
+    }
+
+    /// Whether an undone group can be replayed.
+    pub fn can_redo(&self) -> bool {
+        self.cur_undo < self.live_undos.len()
+    }
+
     pub fn do_undo(&mut self) -> Option<(Rope, RopeDelta, InvalLines, Option<CursorMode>)> {
-        if self.cur_undo <= 1 {
+        if !self.can_undo() {
             return None;
         }
 
@@ -668,7 +678,7 @@ impl Buffer {
     }
 
     pub fn do_redo(&mut self) -> Option<(Rope, RopeDelta, InvalLines, Option<CursorMode>)> {
-        if self.cur_undo >= self.live_undos.len() {
+        if !self.can_redo() {
             return None;
         }
 

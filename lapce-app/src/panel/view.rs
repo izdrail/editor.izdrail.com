@@ -564,11 +564,22 @@ fn panel_view(
         },
     )
     .style(move |s| {
-        s.size_pct(100.0, 100.0).apply_if(
-            !panel.is_position_shown(&position, true)
-                || panel.is_position_empty(&position, true),
-            |s| s.hide(),
-        )
+        let chat_below_explorer = position.is_left()
+            && panel.active_panel_at_position(&PanelPosition::LeftTop, true) == Some((PanelKind::FileExplorer, true))
+            && panel.active_panel_at_position(&PanelPosition::LeftBottom, true) == Some((PanelKind::Chat, true));
+        s.apply_if(!position.is_left(), |s| s.size_pct(100.0, 100.0))
+            .apply_if(position.is_left(), |s| {
+                s.width_full().flex_grow(1.0).flex_basis(0.0).min_height(0.0)
+                    .apply_if(chat_below_explorer && position == PanelPosition::LeftBottom, |s| s.flex_grow(2.0))
+                    .apply_if(position == PanelPosition::LeftBottom, |s| {
+                        s.border_top(1.0).border_color(panel.common.config.get().color(LapceColor::LAPCE_BORDER))
+                    })
+            })
+            .apply_if(
+                !panel.is_position_shown(&position, true)
+                    || panel.is_position_empty(&position, true),
+                |s| s.hide(),
+            )
     })
 }
 
@@ -594,6 +605,19 @@ fn panel_picker(
     let dragging = window_tab_data.common.dragging;
     let is_bottom = position.is_bottom();
     let is_first = position.is_first();
+    let reference_picker_items = move || {
+        panels.with(|order| order.get(&position).is_some_and(|items| {
+            items.iter().all(|kind| match position {
+                PanelPosition::LeftTop | PanelPosition::LeftBottom => matches!(kind,
+                    PanelKind::FileExplorer | PanelKind::DocumentSymbol | PanelKind::SourceControl |
+                    PanelKind::Debug | PanelKind::Plugin | PanelKind::Chat),
+                PanelPosition::BottomLeft | PanelPosition::BottomRight => matches!(kind,
+                    PanelKind::Terminal | PanelKind::Search | PanelKind::Problem |
+                    PanelKind::CallHierarchy | PanelKind::References | PanelKind::Implementation),
+                _ => false,
+            })
+        }))
+    };
     dyn_stack(
         move || {
             panel
@@ -725,6 +749,7 @@ fn panel_picker(
                 }),
                 |s| s.hide(),
             )
+            .apply_if(config.get().ui.reference_workspace && reference_picker_items(), |s| s.hide())
             .apply_if(is_bottom, |s| s.flex_col())
             .apply_if(is_bottom && is_first, |s| s.border_right(1.0))
             .apply_if(is_bottom && !is_first, |s| s.border_left(1.0))

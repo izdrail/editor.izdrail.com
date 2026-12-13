@@ -11,6 +11,7 @@ pub enum MenuEntry {
 
 pub struct Menu {
     pub(crate) popup: bool,
+    pub(crate) compact: bool,
     pub(crate) item: MenuItem,
     pub(crate) children: Vec<MenuEntry>,
 }
@@ -25,9 +26,16 @@ impl Menu {
     pub fn new(title: impl Into<String>) -> Self {
         Self {
             popup: false,
+            compact: false,
             item: MenuItem::new(title),
             children: Vec::new(),
         }
+    }
+
+    /// Use compact, square-corner menu chrome on the in-window Linux/BSD renderer.
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
+        self
     }
 
     pub(crate) fn popup(mut self) -> Self {
