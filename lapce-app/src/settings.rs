@@ -674,7 +674,7 @@ pub fn settings_view(
         .style(move |s| {
             let config = config.get();
             s.padding_horiz(12.0).padding_vert(4.0)
-                .border_radius(6.0)
+                .border_radius(4.0)
                 .border(1.0).border_color(floem::peniko::Color::TRANSPARENT)
                 .focus_visible(|s| s.border_color(config.color(LapceColor::EDITOR_FOCUS)))
                 .apply_if(!compact_navigation(), |s| s.width_pct(100.0))
@@ -756,7 +756,7 @@ pub fn settings_view(
                     .keyboard_navigable()
                     .style(move |s| {
                         s.width_pct(100.0)
-                            .border_radius(10.0)
+                            .border_radius(4.0)
                             .border(1.0)
                             .border_color(
                                 config.get().color(LapceColor::LAPCE_BORDER),
@@ -831,7 +831,7 @@ pub fn settings_view(
                 .min_height(0.0)
                 .min_width(0.0)
                 .margin(12.0)
-                .border_radius(12.0)
+                .border_radius(6.0)
                 .background(config.get().color(LapceColor::PANEL_BACKGROUND))
         }),
     ))
@@ -998,7 +998,7 @@ fn settings_item_view(
                 text_input_view
                     .keyboard_navigable()
                     .style(move |s| {
-                        s.width(300.0).max_width_pct(100.0).flex_shrink(0.0).border(1.0).border_radius(10.0).border_color(
+                        s.width(300.0).max_width_pct(100.0).flex_shrink(0.0).border(1.0).border_radius(4.0).border_color(
                             config.get().color(LapceColor::LAPCE_BORDER),
                         )
                     })
@@ -1325,7 +1325,7 @@ fn color_section_list(
                         s.width(150.0)
                             .margin_vert(6)
                             .border(1)
-                            .border_radius(10)
+                            .border_radius(4)
                             .border_color(
                                 config.get().color(LapceColor::LAPCE_BORDER),
                             )
@@ -1473,7 +1473,7 @@ pub fn theme_color_settings_view(
                     .keyboard_navigable()
                     .style(move |s| {
                         s.width_pct(100.0)
-                            .border_radius(10.0)
+                            .border_radius(4.0)
                             .border(1.0)
                             .border_color(
                                 config.get().color(LapceColor::LAPCE_BORDER),
@@ -1658,7 +1658,7 @@ fn dropdown_view(
             .cursor(CursorStyle::Pointer)
             .border_color(config.get().color(LapceColor::LAPCE_BORDER))
             .border(1.0)
-            .border_radius(10.0)
+            .border_radius(4.0)
             .width(250.0).max_width_pct(100.0)
             .focus_visible(|s| s.border_color(config.get().color(LapceColor::EDITOR_FOCUS)))
             .line_height(1.8)
@@ -1743,7 +1743,7 @@ fn dropdown_scroll(
             .style(move |s| {
                 s.text_ellipsis().padding_horiz(10.0).padding_vert(5.0)
                     .margin_horiz(4.0)
-                    .border_radius(6.0)
+                    .border_radius(4.0)
                     .apply_if(selected.get() == index, |s| s.background(config.get().color(LapceColor::PANEL_CURRENT_BACKGROUND)))
                     .hover(|s| {
                     s.cursor(CursorStyle::Pointer).background(
@@ -1851,7 +1851,7 @@ fn dropdown_scroll(
                 s.background(config.color(LapceColor::LAPCE_SCROLL_BAR))
             })
             .border(1)
-            .border_radius(10.0)
+            .border_radius(4.0)
             .border_color(config.color(LapceColor::LAPCE_BORDER))
             .box_shadow_blur(3.0)
             .box_shadow_color(config.color(LapceColor::LAPCE_DROPDOWN_SHADOW))
@@ -2057,7 +2057,7 @@ pub(crate) fn ai_button_style(
     s.padding_horiz(12.0)
         .padding_vert(6.0)
         .border(1.0)
-        .border_radius(8.0)
+        .border_radius(4.0)
         .border_color(config.get().color(LapceColor::LAPCE_BORDER))
         .background(config.get().color(LapceColor::EDITOR_BACKGROUND))
         .cursor(CursorStyle::Pointer)
@@ -2104,7 +2104,7 @@ fn llm_connection_view(common: Rc<CommonData>) -> impl View {
     let key_focused = create_rw_signal(false);
     let model_input = floem::views::text_input(model).style(move |s| {
         s.width_pct(100.0).min_width(0.0).flex_shrink(0.0)
-            .padding(8.0).border(1.0).border_radius(10.0)
+            .padding(8.0).border(1.0).border_radius(4.0)
             .border_color(config.get().color(LapceColor::LAPCE_BORDER))
             .focus(|s| s.border_color(config.get().color(LapceColor::EDITOR_FOCUS)))
     });
@@ -2218,7 +2218,7 @@ fn llm_connection_view(common: Rc<CommonData>) -> impl View {
                 }
             }
             EventPropagation::Stop
-        }).style(move |s| s.padding(8.0).border(1.0).border_radius(10.0)
+        }).style(move |s| s.padding(8.0).border(1.0).border_radius(4.0)
             .max_width_pct(100.0).flex_shrink(0.0)
             .text_overflow(floem::style::TextOverflow::Wrap)
             .border_color(config.get().color(LapceColor::LAPCE_BORDER))
@@ -2297,7 +2297,7 @@ fn llm_connection_view(common: Rc<CommonData>) -> impl View {
             label(|| "Endpoint".to_string()),
             floem::views::text_input(endpoint).style(move |s| {
                 s.width_pct(100.0).min_width(0.0).flex_shrink(0.0)
-                    .padding(8.0).border(1.0).border_radius(10.0)
+                    .padding(8.0).border(1.0).border_radius(4.0)
                     .border_color(config.get().color(LapceColor::LAPCE_BORDER))
             }),
         )).style(|s| s.flex_col().width_pct(100.0).flex_shrink(0.0).gap(AI_FIELD_GAP)),
@@ -2359,7 +2359,7 @@ fn llm_connection_view(common: Rc<CommonData>) -> impl View {
         label(|| "Test sends a one-token request, which may use provider quota. Saved keys are local plaintext in a private file (0600 on Unix), not encrypted. Never commit that file.".to_string())
             .style(|s| s.max_width_pct(100.0)),
     )).style(move |s| s.flex_col().width_pct(100.0).flex_shrink(0.0).gap(AI_CARD_GAP)
-        .padding(12.0).margin_bottom(16.0).border(1.0).border_radius(10.0)
+        .padding(12.0).margin_bottom(16.0).border(1.0).border_radius(4.0)
         .border_color(config.get().color(LapceColor::LAPCE_BORDER)))
 }
 
