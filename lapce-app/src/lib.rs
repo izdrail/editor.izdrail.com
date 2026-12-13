@@ -139,6 +139,7 @@ pub mod schema_hover;
 pub mod seeder_refs;
 pub mod php_settings;
 pub mod settings;
+mod configure_dialog;
 pub mod snippet;
 pub mod source_control;
 pub mod status;

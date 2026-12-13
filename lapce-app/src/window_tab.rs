@@ -197,6 +197,7 @@ pub struct WindowTabData {
     pub call_hierarchy_data: CallHierarchyData,
     pub about_data: AboutData,
     pub alert_data: AlertBoxData,
+    pub configure_dialog_open: RwSignal<bool>,
     pub layout_rect: RwSignal<Rect>,
     pub title_height: RwSignal<f64>,
     pub status_height: RwSignal<f64>,
@@ -624,6 +625,7 @@ impl WindowTabData {
             },
             about_data,
             alert_data,
+            configure_dialog_open: cx.create_rw_signal(false),
             layout_rect: cx.create_rw_signal(Rect::ZERO),
             title_height,
             status_height,
@@ -935,6 +937,9 @@ impl WindowTabData {
 
             // ==== Configuration / Info Files and Folders ====
             OpenSettings => {
+                self.configure_dialog_open.set(true);
+            }
+            OpenFullSettingsTab => {
                 self.main_split.open_settings();
             }
             OpenAiSettings => {
@@ -2825,6 +2830,15 @@ impl WindowTabData {
 
     pub fn key_down<'a>(&self, event: impl Into<EventRef<'a>> + Copy) -> bool {
         if self.alert_data.active.get_untracked() {
+            return false;
+        }
+        if self.configure_dialog_open.get_untracked() {
+            if let EventRef::Keyboard(key) = event.into() {
+                if key.key.logical_key == Key::Named(NamedKey::Escape) {
+                    self.configure_dialog_open.set(false);
+                    return true;
+                }
+            }
             return false;
         }
         let focus = self.common.focus.get_untracked();

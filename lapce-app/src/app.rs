@@ -649,7 +649,25 @@ impl AppData {
 
         view_id.request_focus();
 
+        let configure_window = key_down_window_data.clone();
         view.window_scale(move || window_scale.get())
+            .on_event(EventListener::KeyDownCapture, move |event| {
+                use floem::keyboard::{Key, NamedKey};
+                let Event::KeyDown(key) = event else { return EventPropagation::Continue; };
+                let Some(tab) = configure_window.active_window_tab() else { return EventPropagation::Continue; };
+                if tab.configure_dialog_open.get_untracked() {
+                    if key.key.logical_key == Key::Named(NamedKey::Escape) {
+                        tab.configure_dialog_open.set(false);
+                        return EventPropagation::Stop;
+                    }
+                } else if !tab.alert_data.active.get_untracked()
+                    && tab.common.keypress.with_untracked(|keys| keys.matches_global_shortcut(key, "open_settings"))
+                {
+                    tab.configure_dialog_open.set(true);
+                    return EventPropagation::Stop;
+                }
+                EventPropagation::Continue
+            })
             .keyboard_navigable()
             .on_event(EventListener::KeyDown, move |event| {
                 if let Event::KeyDown(key_event) = event {
@@ -3686,6 +3704,7 @@ fn window_tab(window_tab_data: Rc<WindowTabData>) -> impl View {
     let window_tab_scope = window_tab_data.scope;
     let hover_active = window_tab_data.common.hover.active;
     let status_height = window_tab_data.status_height;
+    let configure_open = window_tab_data.configure_dialog_open;
 
     let view = stack((
         stack((
@@ -3706,6 +3725,7 @@ fn window_tab(window_tab_data: Rc<WindowTabData>) -> impl View {
             window_origin.set(point);
         })
         .style(|s| s.size_full().flex_col())
+        .disabled(move || configure_open.get())
         .debug_name("Base Layer"),
         completion(window_tab_data.clone()),
         hover(window_tab_data.clone()),
@@ -3715,6 +3735,7 @@ fn window_tab(window_tab_data: Rc<WindowTabData>) -> impl View {
         inline_ai_edit(window_tab_data.clone()),
         palette(window_tab_data.clone()),
         about::about_popup(window_tab_data.clone()),
+        crate::configure_dialog::configure_layer(window_tab_data.clone()),
         alert::alert_box(window_tab_data.alert_data.clone()),
     ))
     .on_cleanup(move || {

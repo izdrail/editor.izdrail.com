@@ -35,6 +35,8 @@ impl EventPropagation {
 
 #[derive(Debug, Hash, PartialEq, Eq, Copy, Clone)]
 pub enum EventListener {
+    /// Window-root key handler before dispatch to a focused view.
+    KeyDownCapture,
     /// Receives [`Event::KeyDown`]
     KeyDown,
     /// Receives [`Event::KeyUp`]
