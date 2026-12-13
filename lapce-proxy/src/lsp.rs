@@ -971,12 +971,21 @@ impl Manager {
                                 },
                             });
                         }
-                        // Reopen all retained documents after a server restart.
+                        // Reopen retained documents routed to this provider, not
+                        // every language it lists. For example, the stock
+                        // server may start for JS while TSZ owns TypeScript.
+                        let owned_languages: Vec<_> = server
+                            .languages
+                            .iter()
+                            .filter(|language| {
+                                registry
+                                    .server(language, laravel_project)
+                                    .is_some_and(|(selected, _)| selected == name)
+                            })
+                            .map(String::as_str)
+                            .collect();
                         for open in documents.values().filter(|open| {
-                            server
-                                .languages
-                                .iter()
-                                .any(|language| language == open.language_id)
+                            owned_languages.contains(&open.language_id)
                         }) {
                             client.sync(
                                 &open.path,
@@ -1498,6 +1507,113 @@ mod tests {
         client.shutdown();
         assert!(!client.alive());
     }
+    #[test]
+    fn mixed_typescript_workspace_opens_documents_only_on_their_provider() {
+        let root = tempfile::tempdir().unwrap();
+        let mut registry = registry::Registry::default();
+        registry.auto_install = false;
+        for name in ["typescript", "tsz"] {
+            let server = registry.servers.get_mut(name).unwrap();
+            server.enabled = true;
+            server.command = "python3".into();
+            server.args = vec![
+                concat!(env!("CARGO_MANIFEST_DIR"), "/src/lsp/mock_server.py")
+                    .into(),
+            ];
+            server.packages.clear();
+        }
+        let manager = Manager::with_registry(
+            Some(root.path().into()),
+            CoreRpcHandler::new(),
+            Ok(registry),
+        );
+        let open = |filename: &str| {
+            let path = root.path().join(filename);
+            std::fs::write(&path, "export const value = 1;\n").unwrap();
+            let uri = Url::from_file_path(&path).unwrap();
+            let buffer = crate::buffer::Buffer::new(
+                lapce_rpc::buffer::BufferId::next(),
+                path,
+            );
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            manager.send(Job::Request {
+                buffer,
+                method: "test/openDocuments".into(),
+                params: json!({}),
+                callback: Box::new(move |result| {
+                    tx.send(result).unwrap();
+                }),
+            });
+            let (_, opened) =
+                rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            (uri, opened)
+        };
+        // Start TSZ, then start the stock server for JS while the TS buffer
+        // remains open. Neither server gets the other's didOpen notification.
+        let (ts, known_to_tsz) = open("example.ts");
+        let (js, known_to_stock) = open("example.js");
+        assert_eq!(known_to_tsz, json!([ts]));
+        assert_eq!(known_to_stock, json!([js]));
+        assert_eq!(open("example.ts").1, json!([ts]));
+        manager.send(Job::Shutdown);
+    }
+
+    #[test]
+    #[ignore = "requires a separately installed official tsz-lsp binary"]
+    fn real_tsz_diagnostics_through_editor_proxy() {
+        let root = tempfile::tempdir().unwrap();
+        let mut registry = registry::Registry::default();
+        registry.auto_install = false;
+        let tsz = registry.servers.get_mut("tsz").unwrap();
+        tsz.enabled = true;
+        let binary = PathBuf::from(std::env::var_os("LAPCE_TEST_TSZ_LSP").unwrap());
+        assert!(binary.is_absolute() && binary.is_file());
+        tsz.command = binary.into_os_string().into_string().unwrap();
+
+        let core = CoreRpcHandler::new();
+        let manager = Manager::with_registry(
+            Some(root.path().into()),
+            core.clone(),
+            Ok(registry),
+        );
+        for (filename, text) in [
+            ("scratch.ts", "export const bad: number = 'wrong';\n"),
+            ("scratch.tsx", "export const alsoBad: number = 'wrong';\n"),
+        ] {
+            let path = root.path().join(filename);
+            std::fs::write(&path, text).unwrap();
+            let uri = Url::from_file_path(&path).unwrap();
+            manager.send(Job::Sync(crate::buffer::Buffer::new(
+                lapce_rpc::buffer::BufferId::next(),
+                path,
+            )));
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut saw_error = false;
+            while Instant::now() < deadline {
+                if let Ok(lapce_rpc::core::CoreRpc::Notification(notification)) =
+                    core.rx().recv_timeout(Duration::from_millis(100))
+                    && let CoreNotification::PublishDiagnostics {
+                        diagnostics,
+                        source,
+                    } = *notification
+                    && source.as_deref() == Some("tsz")
+                    && diagnostics.uri == uri
+                    && diagnostics.diagnostics.iter().any(|item| {
+                        item.code == Some(lsp_types::NumberOrString::Number(2322))
+                    })
+                {
+                    saw_error = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_error,
+                "TSZ did not report the expected error in {filename}"
+            );
+        }
+        manager.send(Job::Shutdown);
+    }
+
     #[test]
     #[ignore = "explicit real language server integration smoke"]
     fn real_pyright_features() {

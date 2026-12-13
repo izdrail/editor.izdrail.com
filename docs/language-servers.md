@@ -40,8 +40,8 @@ An entry for the stock `phpactor` command that omits `args` is backfilled to
 `["language-server"]` on load: a bare `phpactor` invocation prints usage and
 exits instead of serving LSP (item 384). Custom commands keep their own args.
 Custom commands/languages/options are supported. If multiple entries claim a
-language, the enabled alphabetically-first server wins; disable duplicates.
-It is one server per language, not multi-server aggregation.
+language, the enabled server with the highest `priority` wins, with ties broken
+alphabetically. It is one server per language, not multi-server aggregation.
 
 phpactor starts only when a folder is open (item 385): without a workspace it
 would resolve the proxy's working directory as its project root and index or
@@ -63,6 +63,44 @@ Node.js/npm must exist on PATH; seeded TypeScript server requires Node >=22.22.2
 Managed npm launch is Linux/macOS only in this version. Windows needs direct
 commands such as node.exe plus the server script path; npm .cmd shims are not
 silently executed through a shell. Remote workspaces install/run on the proxy host.
+
+## TSZ (experimental TypeScript server)
+
+Gravity uses `typescript-language-server` by default. To try
+[TSZ](https://github.com/tsz-org/tsz), install the native `tsz-lsp` executable
+from the [official release](https://github.com/tsz-org/tsz/releases/tag/v0.1.75)
+for your platform and verify the archive SHA-256 listed on the release page.
+Use the language server (`tsz-lsp`), not the compiler (`tsz`). Gravity does not
+download, verify, update or bundle it. Install only a binary you trust: it runs
+with the editor's permissions and can read your workspace.
+
+In the global `language-servers.toml`, edit the disabled `[servers.tsz]` block
+or add it if your config predates the preset. Use the absolute path to your
+executable, or keep `command = "tsz-lsp"` if it is on the editor's `PATH`.
+For a remote workspace, install and configure it on the proxy host. Restart the
+workspace after the change.
+
+```toml
+[servers.tsz]
+languages = ["typescript", "typescriptreact"]
+command = "/absolute/path/to/tsz-lsp"
+args = []
+enabled = true
+priority = 10
+packages = []
+```
+
+This selects TSZ for `.ts` and `.tsx`; `.js` and `.jsx` keep their existing
+server. Leave `[servers.typescript]` enabled. A custom entry with higher priority
+can still win. If TSZ is missing or fails to start, Gravity does not silently
+substitute another server. To restore the default, set `enabled = false` under
+`[servers.tsz]` and restart the workspace.
+
+Treat TSZ as experimental. In Linux testing of v0.1.75, same-file type errors
+worked, but the server missed an imported-property type error that its compiler
+caught in a NodeNext project. Member completion and cross-file go-to-definition
+also fell short in that fixture. This is a language-server choice, not a change
+to highlighting, builds, or PHP.
 
 ## PHPantom (default PHP provider)
 
