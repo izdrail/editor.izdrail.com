@@ -674,6 +674,7 @@ pub fn settings_view(
         .style(move |s| {
             let config = config.get();
             s.padding_horiz(12.0).padding_vert(4.0)
+                .border_radius(6.0)
                 .border(1.0).border_color(floem::peniko::Color::TRANSPARENT)
                 .focus_visible(|s| s.border_color(config.color(LapceColor::EDITOR_FOCUS)))
                 .apply_if(!compact_navigation(), |s| s.width_pct(100.0))
@@ -746,8 +747,6 @@ pub fn settings_view(
             s.apply_if(compact_navigation(), |s| s.width_pct(100.0).height(40.0))
                 .apply_if(!compact_navigation(), |s| s.height_pct(100.0).width(if available_width.get() < 760.0 { 140.0 } else { 200.0 }))
                 .flex_shrink(0.0)
-                .border_right(1.0)
-                .border_color(config.get().color(LapceColor::LAPCE_BORDER))
         }),
         stack((
             container({
@@ -757,10 +756,13 @@ pub fn settings_view(
                     .keyboard_navigable()
                     .style(move |s| {
                         s.width_pct(100.0)
-                            .border_radius(6.0)
+                            .border_radius(10.0)
                             .border(1.0)
                             .border_color(
                                 config.get().color(LapceColor::LAPCE_BORDER),
+                            )
+                            .background(
+                                config.get().color(LapceColor::EDITOR_BACKGROUND),
                             )
                     })
                     .request_focus(|| {})
@@ -820,9 +822,18 @@ pub fn settings_view(
 
                 .style(|s| s.absolute().size_pct(100.0, 100.0))
             })
-            .style(|s| s.size_pct(100.0, 100.0)),
+            .style(|s| s.width_pct(100.0).flex_grow(1.0).flex_basis(0.0).min_height(0.0)),
         ))
-        .style(|s| s.flex_col().size_pct(100.0, 100.0)),
+        .style(move |s| {
+            s.flex_col()
+                .flex_grow(1.0)
+                .flex_basis(0.0)
+                .min_height(0.0)
+                .min_width(0.0)
+                .margin(12.0)
+                .border_radius(12.0)
+                .background(config.get().color(LapceColor::PANEL_BACKGROUND))
+        }),
     ))
     .style(move |s| s.absolute().size_pct(100.0, 100.0).apply_if(compact_navigation(), |s| s.flex_col()))
     .on_resize(move |rect| available_width.set(rect.width()))
@@ -987,7 +998,7 @@ fn settings_item_view(
                 text_input_view
                     .keyboard_navigable()
                     .style(move |s| {
-                        s.width(300.0).max_width_pct(100.0).flex_shrink(0.0).border(1.0).border_radius(6.0).border_color(
+                        s.width(300.0).max_width_pct(100.0).flex_shrink(0.0).border(1.0).border_radius(10.0).border_color(
                             config.get().color(LapceColor::LAPCE_BORDER),
                         )
                     })
@@ -1129,19 +1140,26 @@ pub fn checkbox(
     config: ReadSignal<Arc<LapceConfig>>,
 ) -> impl View {
     const CHECKBOX_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -2 16 16"><polygon points="5.19,11.83 0.18,7.44 1.82,5.56 4.81,8.17 10,1.25 12,2.75" /></svg>"#;
-    let svg_str = move || if checked() { CHECKBOX_SVG } else { "" }.to_string();
+    let is_checked = create_memo(move |_| checked());
+    let svg_str = move || if is_checked.get() { CHECKBOX_SVG } else { "" }.to_string();
 
     svg(svg_str).style(move |s| {
         let config = config.get();
         let size = config.ui.font_size() as f32;
-        let color = config.color(LapceColor::EDITOR_FOREGROUND);
+        let ring = config.color(LapceColor::EDITOR_DIM);
+        let fill = config.color(LapceColor::SOURCE_CONTROL_ADDED);
+        let tick = config.color(LapceColor::EDITOR_BACKGROUND);
 
-        s.min_width(size)
+        let s = s
+            .min_width(size)
             .size(size, size)
-            .color(color)
-            .border_color(color)
             .border(1.)
-            .border_radius(2.)
+            .border_radius(size / 2.0);
+        if is_checked.get() {
+            s.color(tick).background(fill).border_color(fill)
+        } else {
+            s.color(ring).border_color(ring)
+        }
     })
 }
 
@@ -1307,9 +1325,12 @@ fn color_section_list(
                         s.width(150.0)
                             .margin_vert(6)
                             .border(1)
-                            .border_radius(6)
+                            .border_radius(10)
                             .border_color(
                                 config.get().color(LapceColor::LAPCE_BORDER),
+                            )
+                            .background(
+                                config.get().color(LapceColor::EDITOR_BACKGROUND),
                             )
                     }),
                     empty().style(move |s| {
@@ -1452,10 +1473,13 @@ pub fn theme_color_settings_view(
                     .keyboard_navigable()
                     .style(move |s| {
                         s.width_pct(100.0)
-                            .border_radius(6.0)
+                            .border_radius(10.0)
                             .border(1.0)
                             .border_color(
                                 config.get().color(LapceColor::LAPCE_BORDER),
+                            )
+                            .background(
+                                config.get().color(LapceColor::EDITOR_BACKGROUND),
                             )
                     })
                     .request_focus(|| {})
@@ -1634,7 +1658,7 @@ fn dropdown_view(
             .cursor(CursorStyle::Pointer)
             .border_color(config.get().color(LapceColor::LAPCE_BORDER))
             .border(1.0)
-            .border_radius(6.0)
+            .border_radius(10.0)
             .width(250.0).max_width_pct(100.0)
             .focus_visible(|s| s.border_color(config.get().color(LapceColor::EDITOR_FOCUS)))
             .line_height(1.8)
@@ -1694,6 +1718,9 @@ fn dropdown_scroll(
 ) -> impl View + use<> {
     dropdown_scroll_focus.set(true);
     let selected = create_rw_signal(dropdown.active_index.min(dropdown.items.len().saturating_sub(1)));
+    let row_height = create_rw_signal(28.0_f64);
+    // Row rect the scroll keeps visible during keyboard navigation.
+    let ensure_row = create_rw_signal(Rect::ZERO);
 
     let kind = item.kind.clone();
     let field = item.field.clone();
@@ -1712,8 +1739,11 @@ fn dropdown_scroll(
                 expanded.set(false);
                 if let Some(id) = input_id.get_untracked() { id.request_focus(); }
             })
+            .on_resize(move |rect| row_height.set(rect.height()))
             .style(move |s| {
-                s.text_ellipsis().padding_horiz(10.0).padding_vert(3.0)
+                s.text_ellipsis().padding_horiz(10.0).padding_vert(5.0)
+                    .margin_horiz(4.0)
+                    .border_radius(6.0)
                     .apply_if(selected.get() == index, |s| s.background(config.get().color(LapceColor::PANEL_CURRENT_BACKGROUND)))
                     .hover(|s| {
                     s.cursor(CursorStyle::Pointer).background(
@@ -1730,6 +1760,12 @@ fn dropdown_scroll(
 
     let scroll_size = create_rw_signal(Size::ZERO);
 
+    create_effect(move |_| {
+        let index = selected.get();
+        let height = row_height.get();
+        ensure_row.set(Rect::new(0.0, index as f64 * height, 10.0, (index + 1) as f64 * height));
+    });
+
     scroll({
         dyn_stack(move || items.clone(), |(index,_)| *index, view_fn)
             .style(|s| s.flex_col().width_pct(100.0).cursor(CursorStyle::Pointer))
@@ -1739,6 +1775,7 @@ fn dropdown_scroll(
             .max_height(200.0)
             .set(PropagatePointerWheel, false)
     })
+    .ensure_visible(move || ensure_row.get())
     .keyboard_navigable()
     .request_focus(|| {})
     .on_event(EventListener::KeyDown, move |event| {
@@ -1796,12 +1833,12 @@ fn dropdown_scroll(
             window_origin.x
         };
 
-        let y = if window_origin.y + input_size.height + scroll_size.height + 5.0
+        let y = if window_origin.y + input_size.height + scroll_size.height + 4.0
             > window_size.height
         {
-            window_origin.y - scroll_size.height + 1.0
+            window_origin.y - scroll_size.height - 4.0
         } else {
-            window_origin.y + input_size.height - 1.0
+            window_origin.y + input_size.height + 4.0
         };
 
         s.width(250.0)
@@ -1814,7 +1851,7 @@ fn dropdown_scroll(
                 s.background(config.color(LapceColor::LAPCE_SCROLL_BAR))
             })
             .border(1)
-            .border_radius(6.0)
+            .border_radius(10.0)
             .border_color(config.color(LapceColor::LAPCE_BORDER))
             .box_shadow_blur(3.0)
             .box_shadow_color(config.color(LapceColor::LAPCE_DROPDOWN_SHADOW))
@@ -2020,8 +2057,9 @@ pub(crate) fn ai_button_style(
     s.padding_horiz(12.0)
         .padding_vert(6.0)
         .border(1.0)
-        .border_radius(6.0)
+        .border_radius(8.0)
         .border_color(config.get().color(LapceColor::LAPCE_BORDER))
+        .background(config.get().color(LapceColor::EDITOR_BACKGROUND))
         .cursor(CursorStyle::Pointer)
         .focus_visible(|s| s.border_color(config.get().color(LapceColor::EDITOR_FOCUS)))
         .disabled(|s| s.cursor(CursorStyle::Default).color(config.get().color(LapceColor::LAPCE_ICON_INACTIVE)))
@@ -2066,7 +2104,7 @@ fn llm_connection_view(common: Rc<CommonData>) -> impl View {
     let key_focused = create_rw_signal(false);
     let model_input = floem::views::text_input(model).style(move |s| {
         s.width_pct(100.0).min_width(0.0).flex_shrink(0.0)
-            .padding(8.0).border(1.0).border_radius(6.0)
+            .padding(8.0).border(1.0).border_radius(10.0)
             .border_color(config.get().color(LapceColor::LAPCE_BORDER))
             .focus(|s| s.border_color(config.get().color(LapceColor::EDITOR_FOCUS)))
     });
@@ -2180,7 +2218,7 @@ fn llm_connection_view(common: Rc<CommonData>) -> impl View {
                 }
             }
             EventPropagation::Stop
-        }).style(move |s| s.padding(8.0).border(1.0).border_radius(6.0)
+        }).style(move |s| s.padding(8.0).border(1.0).border_radius(10.0)
             .max_width_pct(100.0).flex_shrink(0.0)
             .text_overflow(floem::style::TextOverflow::Wrap)
             .border_color(config.get().color(LapceColor::LAPCE_BORDER))
@@ -2259,7 +2297,7 @@ fn llm_connection_view(common: Rc<CommonData>) -> impl View {
             label(|| "Endpoint".to_string()),
             floem::views::text_input(endpoint).style(move |s| {
                 s.width_pct(100.0).min_width(0.0).flex_shrink(0.0)
-                    .padding(8.0).border(1.0).border_radius(6.0)
+                    .padding(8.0).border(1.0).border_radius(10.0)
                     .border_color(config.get().color(LapceColor::LAPCE_BORDER))
             }),
         )).style(|s| s.flex_col().width_pct(100.0).flex_shrink(0.0).gap(AI_FIELD_GAP)),
@@ -2321,7 +2359,7 @@ fn llm_connection_view(common: Rc<CommonData>) -> impl View {
         label(|| "Test sends a one-token request, which may use provider quota. Saved keys are local plaintext in a private file (0600 on Unix), not encrypted. Never commit that file.".to_string())
             .style(|s| s.max_width_pct(100.0)),
     )).style(move |s| s.flex_col().width_pct(100.0).flex_shrink(0.0).gap(AI_CARD_GAP)
-        .padding(12.0).margin_bottom(16.0).border(1.0).border_radius(6.0)
+        .padding(12.0).margin_bottom(16.0).border(1.0).border_radius(10.0)
         .border_color(config.get().color(LapceColor::LAPCE_BORDER)))
 }
 
