@@ -477,7 +477,7 @@ impl WindowTabData {
         let agent_runs = window_common.agent_runs.clone();
         let panel_available_size = cx.create_memo(move |_| {
             let title_height = title_height.get();
-            let status_height = status_height.get();
+            let status_height = if config.get().ui.show_status_bar { status_height.get() } else { 0.0 };
             let num_window_tabs = window_common.num_window_tabs.get();
             let window_size = window_common.size.get();
             Size::new(
@@ -492,18 +492,19 @@ impl WindowTabData {
                     },
             )
         });
+        let chat_on_left = common.config.get_untracked().ui.chat_on_left;
         let panel = workspace_info
             .as_ref()
             .map(|i| {
                 let mut panel_order = db
                     .get_panel_orders()
-                    .unwrap_or_else(|_| default_panel_order());
-                // The restore path skipped PanelData::new, so a saved layout
-                // without Chat opened a blank right container.
-                crate::panel::data::ensure_core_panels(&mut panel_order);
+                    .unwrap_or_else(|_| default_panel_order(chat_on_left));
+                crate::panel::data::ensure_core_panels(&mut panel_order, chat_on_left);
                 let mut saved_styles = i.panel.styles.clone();
+                if chat_on_left {
+                    crate::panel::data::migrate_stock_chat(&mut panel_order, &mut saved_styles);
+                }
                 crate::panel::data::clamp_styles(&mut saved_styles, &panel_order);
-                crate::panel::data::prefer_chat_on_right(&mut saved_styles, &panel_order);
                 PanelData {
                     panels: cx.create_rw_signal(panel_order),
                     styles: cx.create_rw_signal(saved_styles),
@@ -522,7 +523,7 @@ impl WindowTabData {
             .unwrap_or_else(|| {
                 let panel_order = db
                     .get_panel_orders()
-                    .unwrap_or_else(|_| default_panel_order());
+                    .unwrap_or_else(|_| default_panel_order(chat_on_left));
                 PanelData::new(
                     cx,
                     panel_order,

@@ -112,6 +112,11 @@ trim-search-results-whitespace = true
 list-line-height = 25
 tab-close-button = "Right"
 open-editors-visible = true
+show-menu-bar = true
+show-toolbar = true
+show-status-bar = true
+chat-on-left = true
+reference-workspace = false
 
 [ai-autocomplete]
 backend = "local"

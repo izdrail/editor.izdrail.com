@@ -1,7 +1,7 @@
 use std::{path::Path, rc::Rc, sync::Arc};
 
 use floem::{
-    View,
+    IntoView, View,
     event::{Event, EventListener, EventPropagation},
     kurbo::Rect,
     peniko::Color,
@@ -67,26 +67,50 @@ pub fn file_explorer_panel(
     let config = window_tab_data.common.config;
     let data = window_tab_data.file_explorer.clone();
     let source_control = window_tab_data.source_control.clone();
-    PanelBuilder::new(config, position)
-        .add_height_style(
-            "Open Editors",
-            // About 8 rows plus the group header. 150 showed only 4 rows.
-            230.0,
-            container(open_editors_view(window_tab_data.clone()))
-                .style(|s| s.size_full()),
-            window_tab_data.panel.section_open(PanelSection::OpenEditor),
-            move |s| s.apply_if(!config.get().ui.open_editors_visible, |s| s.hide()),
-        )
-        .add(
-            "File Explorer",
-            container(file_explorer_view(data, source_control))
-                .style(|s| s.size_full()),
-            window_tab_data
-                .panel
-                .section_open(PanelSection::FileExplorer),
-        )
-        .build()
-        .debug_name("File Explorer Panel")
+    let panel = window_tab_data.panel.clone();
+    let chat_below = move || {
+        position == PanelPosition::LeftTop
+            && panel.active_panel_at_position(&PanelPosition::LeftBottom, true) == Some((PanelKind::Chat, true))
+    };
+    let window_open_editors = window_tab_data.panel.section_open(PanelSection::OpenEditor);
+    let refresh = data.clone();
+    let project_name = data.common.workspace.path.as_ref().and_then(|p| p.file_name())
+        .map(|name| name.to_string_lossy().into_owned()).unwrap_or_else(|| "Project".into());
+    let project_header = stack((
+        svg(move || config.get().ui_svg(LapceIcons::FILE_EXPLORER)).style(|s| s.size(12.0, 12.0).margin_right(4.0)),
+        label(move || project_name.clone()).style(|s| s.flex_grow(1.0).min_width(0.0).text_ellipsis().selectable(false)),
+        clickable_icon(|| LapceIcons::DEBUG_RESTART, move || refresh.reload(),
+            || false, || false, || "Refresh project tree", config).keyboard_navigable(),
+    )).style(move |s| s.height(26.0).width_full().padding_horiz(6.0).items_center()
+        .border_bottom(1.0).border_color(config.get().color(LapceColor::LAPCE_BORDER))
+        .apply_if(!config.get().ui.reference_workspace, |s| s.hide()));
+    let tree = floem::views::dyn_container(
+        move || config.get().ui.reference_workspace,
+        move |reference| {
+            if reference {
+                return container(file_explorer_view(data.clone(), source_control.clone()))
+                    .style(|s| s.size_full()).into_any();
+            }
+            let data = data.clone();
+            let source_control = source_control.clone();
+            let window_tab = window_tab_data.clone();
+            let chat_below = chat_below.clone();
+            PanelBuilder::new(config, position)
+                .add_height_style(
+                    "Open Editors", 230.0,
+                    container(open_editors_view(window_tab.clone())).style(|s| s.size_full()),
+                    window_open_editors,
+                    move |s| {
+                        s.apply_if(!config.get().ui.open_editors_visible, |s| s.hide())
+                            .apply_if(chat_below() && window_open_editors.get(), |s| s.height(88.0))
+                    },
+                ).add("File Explorer",
+                    container(file_explorer_view(data, source_control)).style(|s| s.size_full()),
+                    window_tab.panel.section_open(PanelSection::FileExplorer),
+                ).build().style(|s| s.size_full()).into_any()
+        },
+    ).style(|s| s.flex_grow(1.0).min_height(0.0).width_full());
+    stack((project_header, tree)).style(|s| s.size_full().flex_col()).debug_name("File Explorer Panel")
 }
 
 /// Initialize the file explorer's naming (renaming, creating, etc.) editor with the given path.
@@ -188,6 +212,7 @@ fn file_node_text_view(
                     label(move || path.to_string_lossy().to_string()).style(
                         move |s| {
                             s.height(ui_line_height.get())
+                                .apply_if(config.get().ui.reference_workspace, |s| s.hide())
                                 .color(
                                     config
                                         .get()
