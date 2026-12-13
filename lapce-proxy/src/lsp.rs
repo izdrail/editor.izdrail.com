@@ -1499,6 +1499,62 @@ mod tests {
         assert!(!client.alive());
     }
     #[test]
+    #[ignore = "requires a separately installed official tsz-lsp binary"]
+    fn real_tsz_diagnostics_through_editor_proxy() {
+        let root = tempfile::tempdir().unwrap();
+        let mut registry = registry::Registry::default();
+        registry.auto_install = false;
+        let tsz = registry.servers.get_mut("tsz").unwrap();
+        tsz.enabled = true;
+        let binary = PathBuf::from(std::env::var_os("LAPCE_TEST_TSZ_LSP").unwrap());
+        assert!(binary.is_absolute() && binary.is_file());
+        tsz.command = binary.into_os_string().into_string().unwrap();
+
+        let core = CoreRpcHandler::new();
+        let manager = Manager::with_registry(
+            Some(root.path().into()),
+            core.clone(),
+            Ok(registry),
+        );
+        for (filename, text) in [
+            ("scratch.ts", "export const bad: number = 'wrong';\n"),
+            ("scratch.tsx", "export const alsoBad: number = 'wrong';\n"),
+        ] {
+            let path = root.path().join(filename);
+            std::fs::write(&path, text).unwrap();
+            let uri = Url::from_file_path(&path).unwrap();
+            manager.send(Job::Sync(crate::buffer::Buffer::new(
+                lapce_rpc::buffer::BufferId::next(),
+                path,
+            )));
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut saw_error = false;
+            while Instant::now() < deadline {
+                if let Ok(lapce_rpc::core::CoreRpc::Notification(notification)) =
+                    core.rx().recv_timeout(Duration::from_millis(100))
+                    && let CoreNotification::PublishDiagnostics {
+                        diagnostics,
+                        source,
+                    } = *notification
+                    && source.as_deref() == Some("tsz")
+                    && diagnostics.uri == uri
+                    && diagnostics.diagnostics.iter().any(|item| {
+                        item.code == Some(lsp_types::NumberOrString::Number(2322))
+                    })
+                {
+                    saw_error = true;
+                    break;
+                }
+            }
+            assert!(
+                saw_error,
+                "TSZ did not report the expected error in {filename}"
+            );
+        }
+        manager.send(Job::Shutdown);
+    }
+
+    #[test]
     #[ignore = "explicit real language server integration smoke"]
     fn real_pyright_features() {
         let root = tempfile::tempdir().unwrap();
