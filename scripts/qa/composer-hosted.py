@@ -56,11 +56,25 @@ def run(*args):
     subprocess.run(['xdotool', *args], env=env, check=True, timeout=10)
 
 def assert_composer_text(expected):
-    # Read, never paste; clipboard belongs to this disposable X server only.
+    # Re-read only, never paste, retype, or send Copy twice. X input and
+    # clipboard ownership can settle after xdotool has returned. The two
+    # checkpoints use distinct drafts so a prior successful copy cannot pass.
+    wanted = expected.encode('utf-8')
     run('key', 'ctrl+a', 'ctrl+c'); time.sleep(0.3)
-    copied = subprocess.run(['xclip', '-selection', 'clipboard', '-o'], env=env, text=True, capture_output=True, check=True, timeout=5).stdout
-    if copied != expected:
-        raise RuntimeError('Composer draft focus/copy mismatch; inspect preserved PNGs and logs')
+    deadline = time.monotonic() + 2.0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            result = subprocess.run(['xclip', '-selection', 'clipboard', '-o'], env=env,
+                                    capture_output=True, check=False, timeout=remaining)
+        except subprocess.TimeoutExpired:
+            break
+        if time.monotonic() <= deadline and result.returncode == 0 and result.stdout == wanted:
+            return
+        time.sleep(min(0.05, max(0, deadline - time.monotonic())))
+    raise RuntimeError('Composer draft focus/copy mismatch; inspect preserved PNGs and logs')
 
 def shot(name):
     time.sleep(1)
