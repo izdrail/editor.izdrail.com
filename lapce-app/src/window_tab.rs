@@ -188,6 +188,7 @@ pub struct WindowTabData {
     pub terminal: TerminalPanelData,
     pub plugin: PluginData,
     pub chat: crate::panel::chat_view::ChatData,
+    pub agent_planning: Option<Rc<crate::agent_planning::PlanningStore>>,
     pub code_action: RwSignal<CodeActionData>,
     pub code_lens: RwSignal<Option<ViewId>>,
     pub source_control: SourceControlData,
@@ -597,6 +598,7 @@ impl WindowTabData {
             crate::chat_session::workspace_directory(&root, &format!("{}:{:?}", workspace.kind, workspace.path))
         });
         let chat = crate::panel::chat_view::ChatData::new(cx, chat_storage, common.config.get_untracked().ai_chat.save_history, agent_runs);
+        let agent_planning = db.agent_planning_store(&workspace).map(Rc::new);
         // Project indexing is proxy-owned. Do not acquire a second Tantivy writer.
         let project_index = None;
         let window_tab_data = Self {
@@ -614,6 +616,7 @@ impl WindowTabData {
             source_control,
             plugin,
             chat,
+            agent_planning,
             rename,
             inline_ai_edit,
             global_search,
@@ -1599,6 +1602,7 @@ impl WindowTabData {
                 self.toggle_panel_visual(PanelKind::SourceControl);
             }
             ToggleAiChat => { self.toggle_panel_visual(PanelKind::Chat); },
+            OpenAgentPlanning => self.show_panel(PanelKind::AgentPlanning),
             TogglePluginVisual => {
                 self.toggle_panel_visual(PanelKind::Plugin);
             }
@@ -2837,7 +2841,7 @@ impl WindowTabData {
             }
             if crate::text_input::form_input_traversal(&key.key.logical_key, key.modifiers)
                 && (self.common.keyboard_focus.get_untracked().is_some()
-                    || focus == Focus::Panel(PanelKind::Search))
+                    || matches!(focus, Focus::Panel(PanelKind::Search | PanelKind::AgentPlanning)))
             {
                 return false;
             }
@@ -3410,6 +3414,7 @@ impl WindowTabData {
     fn toggle_panel_focus(&self, kind: PanelKind) {
         let should_hide = match kind {
             PanelKind::Chat
+            | PanelKind::AgentPlanning
             | PanelKind::Plugin
             | PanelKind::Problem
             | PanelKind::Debug

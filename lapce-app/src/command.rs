@@ -720,6 +720,10 @@ pub enum LapceWorkbenchCommand {
     #[strum(serialize = "toggle_ai_chat")]
     ToggleAiChat,
 
+    #[strum(message = "Open Agent Planning")]
+    #[strum(serialize = "open_agent_planning")]
+    OpenAgentPlanning,
+
     #[strum(serialize = "toggle_file_explorer_visual")]
     ToggleFileExplorerVisual,
 

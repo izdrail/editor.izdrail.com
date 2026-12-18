@@ -20,6 +20,7 @@ pub enum PanelKind {
     DocumentSymbol,
     References,
     Implementation,
+    AgentPlanning,
 }
 
 impl PanelKind {
@@ -37,6 +38,7 @@ impl PanelKind {
             PanelKind::DocumentSymbol => LapceIcons::DOCUMENT_SYMBOL,
             PanelKind::References => LapceIcons::REFERENCES,
             PanelKind::Implementation => LapceIcons::IMPLEMENTATION,
+            PanelKind::AgentPlanning => LapceIcons::SYMBOL_KIND_INTERFACE,
         }
     }
 
@@ -64,6 +66,7 @@ impl PanelKind {
             PanelKind::DocumentSymbol => PanelPosition::RightTop,
             PanelKind::References => PanelPosition::BottomLeft,
             PanelKind::Implementation => PanelPosition::BottomLeft,
+            PanelKind::AgentPlanning => PanelPosition::BottomLeft,
         }
     }
 }
