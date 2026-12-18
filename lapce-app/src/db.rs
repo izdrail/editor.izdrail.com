@@ -431,6 +431,14 @@ impl LapceDb {
             .join("bookmarks.json")
     }
 
+    pub fn agent_planning_store(&self, workspace: &LapceWorkspace) -> Option<crate::agent_planning::PlanningStore> {
+        workspace.path.as_ref()?;
+        let directory = self.workspace_folder
+            .join(workspace_folder_name(workspace))
+            .join("agent-planning");
+        Some(crate::agent_planning::PlanningStore::new(directory))
+    }
+
     pub fn get_doc_info(
         &self,
         workspace: &LapceWorkspace,

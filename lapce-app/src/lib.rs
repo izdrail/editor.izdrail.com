@@ -11,6 +11,7 @@ pub mod agent_checkpoint;
 pub mod agent_exec;
 pub mod agent_loop;
 pub mod agent_mcp;
+pub mod agent_planning;
 pub mod agent_protocol;
 pub mod agent_read;
 pub mod agent_review_ui;

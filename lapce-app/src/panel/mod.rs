@@ -1,3 +1,4 @@
+pub mod agent_planning_view;
 pub mod chat_view;
 pub mod call_hierarchy_view;
 pub mod data;

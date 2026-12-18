@@ -39,7 +39,8 @@ pub fn default_panel_order() -> PanelOrder {
             PanelKind::Problem,
             PanelKind::CallHierarchy,
             PanelKind::References,
-            PanelKind::Implementation
+            PanelKind::Implementation,
+            PanelKind::AgentPlanning,
         ],
     );
     order.insert(
@@ -61,6 +62,9 @@ pub fn ensure_core_panels(panels: &mut PanelOrder) {
     }
     if !panels.values().any(|items| items.contains(&PanelKind::Chat)) {
         panels.entry(PanelPosition::RightTop).or_default().push_back(PanelKind::Chat);
+    }
+    if !panels.values().any(|items| items.contains(&PanelKind::AgentPlanning)) {
+        panels.entry(PanelPosition::BottomLeft).or_default().push_back(PanelKind::AgentPlanning);
     }
 }
 
@@ -550,6 +554,20 @@ pub fn panel_position(
 #[cfg(test)]
 mod debug_panel_tests {
     use super::*;
+
+    #[test]
+    fn agent_planning_restores_once_and_preserves_user_placement() {
+        let mut order = PanelOrder::new();
+        order.insert(PanelPosition::BottomLeft, im::vector![PanelKind::Terminal]);
+        ensure_core_panels(&mut order);
+        ensure_core_panels(&mut order);
+        assert_eq!(order[&PanelPosition::BottomLeft], im::vector![PanelKind::Terminal, PanelKind::AgentPlanning]);
+        order.insert(PanelPosition::RightTop, im::vector![PanelKind::Chat, PanelKind::AgentPlanning]);
+        order.insert(PanelPosition::BottomLeft, im::vector![PanelKind::Terminal]);
+        ensure_core_panels(&mut order);
+        assert_eq!(order[&PanelPosition::RightTop], im::vector![PanelKind::Chat, PanelKind::AgentPlanning]);
+        assert_eq!(order[&PanelPosition::BottomLeft], im::vector![PanelKind::Terminal]);
+    }
 
     #[test]
     fn debug_is_in_default_layout() {
