@@ -2,7 +2,7 @@
 
 Open **Agent Planning** from the bottom panel or run **Open Agent Planning** from the command palette after opening a workspace. Create a Goal, Intent, Issue, Hint, or Digest with a task name and a title. Reuse a task name to keep entries in the same stream. An entry's task button narrows the feed to that stream. Use **Clear task filter** to return to all tasks.
 
-Search matches entry text, type, status, task name and `#ID`. You can also filter by type, sort newest or oldest first, and move between pages. Expand **Details** to read the note and update its planning status. A Done status is manually recorded, not proof a model or verification command ran. Refresh to pick up changes from another window.
+Search matches entry text, type, status, task name and `#ID`. Filter by type or status (for example, choose **Blocked** to triage a stream), sort newest or oldest first, and move between pages. Expand **Details** to read the note and update its planning status. Use **Edit entry** to correct its text, type, status, or task without changing its original ID or timestamp. A Done status is manually recorded, not proof a model or verification command ran. Refresh to pick up changes from another window.
 
 Planning entries are kept in the editor's local per-workspace state, outside the project. They are not included in commits, do not create GitHub issues, and aren't sent to a model or synchronised to another machine. This is separate from Chat, the live Runs view and `/goal`. Planner content never starts an agent or runs a command.
 

@@ -4,6 +4,7 @@ use chrono::{DateTime, Local};
 use floem::{
     View,
     event::EventListener,
+    kurbo::Point,
     reactive::{
         ReadSignal, RwSignal, SignalGet, SignalUpdate, SignalWith, create_rw_signal,
     },
@@ -100,6 +101,7 @@ fn wrap_row(s: floem::style::Style) -> floem::style::Style {
 struct Filters {
     search: RwSignal<String>,
     kind: RwSignal<Option<Kind>>,
+    status: RwSignal<Option<Status>>,
     task: RwSignal<Option<String>>,
     newest: RwSignal<bool>,
     page: RwSignal<usize>,
@@ -109,11 +111,15 @@ impl Filters {
     fn visible(self, entries: RwSignal<Vec<Entry>>) -> Vec<Entry> {
         let query = self.search.get();
         let kind = self.kind.get();
+        let status = self.status.get();
         let task = self.task.get();
         entries.with(|entries| {
             entries
                 .iter()
-                .filter(|entry| matches_entry(entry, &query, kind, task.as_deref()))
+                .filter(|entry| {
+                    status.is_none_or(|status| status == entry.status)
+                        && matches_entry(entry, &query, kind, task.as_deref())
+                })
                 .cloned()
                 .collect()
         })
@@ -122,11 +128,15 @@ impl Filters {
     fn count(self, entries: RwSignal<Vec<Entry>>) -> usize {
         let query = self.search.get();
         let kind = self.kind.get();
+        let status = self.status.get();
         let task = self.task.get();
         entries.with(|entries| {
             entries
                 .iter()
-                .filter(|entry| matches_entry(entry, &query, kind, task.as_deref()))
+                .filter(|entry| {
+                    status.is_none_or(|status| status == entry.status)
+                        && matches_entry(entry, &query, kind, task.as_deref())
+                })
                 .count()
         })
     }
@@ -172,12 +182,50 @@ impl Feed {
     }
 }
 
+#[derive(Clone, Copy)]
+struct EditForm {
+    open: RwSignal<bool>,
+    kind: RwSignal<Kind>,
+    status: RwSignal<Status>,
+    task: RwSignal<String>,
+    title: RwSignal<String>,
+    details: RwSignal<String>,
+    expected: RwSignal<Option<Entry>>,
+    scroll_request: RwSignal<usize>,
+}
+
+impl EditForm {
+    fn load(self, entry: Entry) {
+        if self.open.get_untracked() {
+            return;
+        }
+        self.kind.set(entry.kind);
+        self.status.set(entry.status);
+        self.task.set(entry.task.clone());
+        self.title.set(entry.title.clone());
+        self.details.set(entry.body.clone());
+        self.expected.set(Some(entry));
+        self.open.set(true);
+        self.scroll_request
+            .update(|epoch| *epoch = epoch.wrapping_add(1));
+    }
+
+    fn end_edit(self) {
+        self.expected.set(None);
+        self.title.set(String::new());
+        self.details.set(String::new());
+        self.open.set(false);
+    }
+}
+
 fn entry_view(
     entry: Entry,
     feed: Feed,
     filters: Filters,
+    form: EditForm,
     config: Config,
 ) -> impl View {
+    let snapshot = entry.clone();
     let open = create_rw_signal(false);
     let selected_task = entry.task.clone();
     let button_task = entry.task.clone();
@@ -255,6 +303,13 @@ fn entry_view(
                     open.update(|value| *value = !*value);
                 },
             ),
+            action(
+                || "Edit entry".into(),
+                || false,
+                config,
+                move || form.load(snapshot.clone()),
+            )
+            .disabled(move || form.open.get()),
         ))
         .style(wrap_row),
         v_stack((
@@ -334,6 +389,7 @@ pub fn agent_planning_panel(tab: Rc<WindowTabData>) -> impl View {
     let filters = Filters {
         search: create_rw_signal(String::new()),
         kind: create_rw_signal(None),
+        status: create_rw_signal(None),
         task: create_rw_signal(None),
         newest: create_rw_signal(true),
         page: create_rw_signal(0),
@@ -348,6 +404,18 @@ pub fn agent_planning_panel(tab: Rc<WindowTabData>) -> impl View {
     let form_task = create_rw_signal(String::new());
     let form_title = create_rw_signal(String::new());
     let form_details = create_rw_signal(String::new());
+    let editing_entry = create_rw_signal(None::<Entry>);
+    let scroll_request = create_rw_signal(0usize);
+    let edit_form = EditForm {
+        open: form_open,
+        kind: form_kind,
+        status: form_status,
+        task: form_task,
+        title: form_title,
+        details: form_details,
+        expected: editing_entry,
+        scroll_request,
+    };
     let refresh = feed.clone();
     let submit = feed.clone();
 
@@ -373,7 +441,9 @@ pub fn agent_planning_panel(tab: Rc<WindowTabData>) -> impl View {
         .disabled(move || !available),
         action(
             move || {
-                if form_open.get() {
+                if editing_entry.with(|entry| entry.is_some()) {
+                    "Cancel edit"
+                } else if form_open.get() {
                     "Close form"
                 } else {
                     "+ New entry"
@@ -383,6 +453,10 @@ pub fn agent_planning_panel(tab: Rc<WindowTabData>) -> impl View {
             move || form_open.get(),
             config,
             move || {
+                if editing_entry.with_untracked(|entry| entry.is_some()) {
+                    edit_form.end_edit();
+                    return;
+                }
                 if !form_open.get_untracked() && form_task.get_untracked().is_empty()
                 {
                     if let Some(task) = filters.task.get_untracked() {
@@ -397,7 +471,14 @@ pub fn agent_planning_panel(tab: Rc<WindowTabData>) -> impl View {
     .style(wrap_row);
 
     let form = v_stack((
-        label(|| "Create a planning entry"),
+        label(move || {
+            editing_entry.with(|entry| {
+                entry.as_ref().map_or_else(
+                    || "Create a planning entry".into(),
+                    |entry| format!("Edit entry #{}", entry.id),
+                )
+            })
+        }),
         floem::views::h_stack_from_iter(Kind::ALL.into_iter().map(|kind| {
             action(
                 move || kind.label().into(),
@@ -420,27 +501,37 @@ pub fn agent_planning_panel(tab: Rc<WindowTabData>) -> impl View {
         input(form_title, "Entry title", config),
         input(form_details, "Details (optional)", config),
         action(
-            || "Save entry".into(),
+            move || {
+                if editing_entry.with(|entry| entry.is_some()) {
+                    "Save changes"
+                } else {
+                    "Save entry"
+                }
+                .into()
+            },
             || true,
             config,
             move || {
                 let Some(store) = &submit.store else { return };
                 let task = form_task.get_untracked();
-                if submit.accept(
-                    store.create(Draft {
-                        kind: form_kind.get_untracked(),
-                        status: form_status.get_untracked(),
-                        task: task.clone(),
-                        title: form_title.get_untracked(),
-                        body: form_details.get_untracked(),
-                    }),
-                    "Planning entry saved.",
-                ) {
-                    form_title.set(String::new());
-                    form_details.set(String::new());
-                    form_open.set(false);
+                let draft = Draft {
+                    kind: form_kind.get_untracked(),
+                    status: form_status.get_untracked(),
+                    task: task.clone(),
+                    title: form_title.get_untracked(),
+                    body: form_details.get_untracked(),
+                };
+                let entry = editing_entry.get_untracked();
+                let (result, response) = if let Some(entry) = &entry {
+                    (store.update(entry, draft), "Planning entry updated.")
+                } else {
+                    (store.create(draft), "Planning entry saved.")
+                };
+                if submit.accept(result, response) {
+                    edit_form.end_edit();
                     filters.task.set(Some(task.trim().into()));
                     filters.kind.set(None);
+                    filters.status.set(None);
                     filters.search.set(String::new());
                     filters.newest.set(true);
                     filters.page.set(0);
@@ -501,6 +592,32 @@ pub fn agent_planning_panel(tab: Rc<WindowTabData>) -> impl View {
             ),
         ))
         .style(wrap_row),
+        h_stack((
+            action(
+                || "All statuses".into(),
+                move || filters.status.get().is_none(),
+                config,
+                move || {
+                    filters.status.set(None);
+                    filters.page.set(0);
+                },
+            ),
+            floem::views::h_stack_from_iter(Status::ALL.into_iter().map(
+                move |status| {
+                    action(
+                        move || status.label().into(),
+                        move || filters.status.get() == Some(status),
+                        config,
+                        move || {
+                            filters.status.set(Some(status));
+                            filters.page.set(0);
+                        },
+                    )
+                },
+            ))
+            .style(wrap_row),
+        ))
+        .style(wrap_row),
         h_stack((action(
             move || {
                 filters.task.get().map_or_else(
@@ -532,8 +649,8 @@ pub fn agent_planning_panel(tab: Rc<WindowTabData>) -> impl View {
                 .take(PAGE_SIZE)
                 .collect::<Vec<_>>()
         },
-        |entry| (entry.id, entry.status as u8),
-        move |entry| entry_view(entry, feed.clone(), filters, config),
+        |entry| (entry.id, entry.revision),
+        move |entry| entry_view(entry, feed.clone(), filters, edit_form, config),
     )
     .style(|s| s.flex_col().width_full().min_width(0.0));
 
@@ -622,6 +739,7 @@ pub fn agent_planning_panel(tab: Rc<WindowTabData>) -> impl View {
                 .gap(10.0)
         }),
     )
+    .scroll_to(move || (scroll_request.get() != 0).then_some(Point::ZERO))
     .on_event_cont(EventListener::PointerDown, move |_| {
         focus.set(Focus::Panel(PanelKind::AgentPlanning))
     })

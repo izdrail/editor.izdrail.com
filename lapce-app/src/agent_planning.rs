@@ -79,6 +79,8 @@ pub struct Entry {
     pub title: String,
     pub body: String,
     pub created_at_unix_ms: i64,
+    #[serde(default)]
+    pub revision: u64,
 }
 
 pub struct Draft {
@@ -219,7 +221,27 @@ impl PlanningStore {
             }
             let id = entries.last().map_or(Some(1), |last| last.id.checked_add(1))
                 .context("No more planning entry IDs are available")?;
-            entries.push(Entry { id, kind: draft.kind, status: draft.status, task, title, body, created_at_unix_ms: Utc::now().timestamp_millis() });
+            entries.push(Entry { id, kind: draft.kind, status: draft.status, task, title, body, created_at_unix_ms: Utc::now().timestamp_millis(), revision: 0 });
+            Ok(())
+        })
+    }
+
+    pub fn update(&self, expected: &Entry, draft: Draft) -> Result<Vec<Entry>> {
+        let task = field(draft.task, MAX_TASK, "Task", true, true)?;
+        let title = field(draft.title, MAX_TITLE, "Title", true, true)?;
+        let body = field(draft.body, MAX_BODY, "Details", false, false)?;
+        self.edit(move |entries| {
+            let entry = entries.iter_mut().find(|entry| entry.id == expected.id)
+                .context("Planning entry no longer exists")?;
+            if entry != expected {
+                bail!("This entry changed in another window. Refresh before updating it.");
+            }
+            entry.revision = entry.revision.checked_add(1).context("Entry revision limit reached")?;
+            entry.kind = draft.kind;
+            entry.status = draft.status;
+            entry.task = task;
+            entry.title = title;
+            entry.body = body;
             Ok(())
         })
     }
@@ -235,6 +257,7 @@ impl PlanningStore {
             if entry.status != expected {
                 bail!("This entry changed in another window. Refresh before updating it.");
             }
+            entry.revision = entry.revision.checked_add(1).context("Entry revision limit reached")?;
             entry.status = status;
             Ok(())
         })
@@ -315,6 +338,26 @@ mod tests {
         assert!(store.set_status(1, Status::Planned, Status::Done).is_err());
         assert_eq!(store.load().unwrap()[0].status, Status::Blocked);
         assert_eq!(store.create(draft()).unwrap()[1].id, 2);
+    }
+
+    #[test]
+    fn edit_preserves_identity_and_rejects_a_stale_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PlanningStore::new(tmp.path().to_path_buf());
+        let original = store.create(draft()).unwrap().remove(0);
+        let mut edit = draft();
+        edit.title = "Updated title".into();
+        edit.task = "New stream".into();
+        edit.kind = Kind::Intent;
+        let saved = store.update(&original, edit).unwrap().remove(0);
+        assert_eq!(saved.id, original.id);
+        assert_eq!(saved.created_at_unix_ms, original.created_at_unix_ms);
+        assert_eq!(saved.revision, 1);
+        assert_eq!(saved.title, "Updated title");
+        assert_eq!(saved.task, "New stream");
+        assert_eq!(saved.kind, Kind::Intent);
+        assert!(store.update(&original, draft()).is_err());
+        assert_eq!(store.load().unwrap(), vec![saved]);
     }
 
     #[test]
