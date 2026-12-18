@@ -83,6 +83,7 @@ pub struct TextInput {
     buffer: BufferState,
     pub(crate) placeholder_text: Option<String>,
     on_enter: Option<Box<dyn Fn()>>,
+    on_escape: Option<Box<dyn Fn()>>,
     placeholder_buff: Option<TextLayout>,
     placeholder_style: PlaceholderStyle,
     selection_style: SelectionStyle,
@@ -171,6 +172,7 @@ pub fn text_input(buffer: RwSignal<String>) -> TextInput {
         last_pointer_down: Point::ZERO,
         last_cursor_action_on: Instant::now(),
         on_enter: None,
+        on_escape: None,
     }
     .keyboard_navigable()
     .on_event_stop(EventListener::FocusGained, move |_| {
@@ -256,6 +258,12 @@ impl TextInput {
     /// Add action that will run on `Enter` key press.
     pub fn on_enter(mut self, action: impl Fn() + 'static) -> Self {
         self.on_enter = Some(Box::new(action));
+        self
+    }
+
+    /// Add an Escape key action in place of clearing input focus.
+    pub fn on_escape(mut self, action: impl Fn() + 'static) -> Self {
+        self.on_escape = Some(Box::new(action));
         self
     }
 }
@@ -785,7 +793,11 @@ impl TextInput {
                 true
             }
             Key::Named(NamedKey::Escape) => {
-                cx.app_state.clear_focus();
+                if let Some(action) = &self.on_escape {
+                    action();
+                } else {
+                    cx.app_state.clear_focus();
+                }
                 true
             }
             Key::Named(NamedKey::Enter) => {

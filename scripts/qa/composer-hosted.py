@@ -1115,7 +1115,9 @@ with (out / 'xvfb.log').open('w') as xlog, (out / 'editor.log').open('w') as log
         settings_file.write_text(enclosing_settings); time.sleep(3)
         if (project / 'enclosing_lexical.php').read_text() != enclosing_text:
             raise RuntimeError('Enclosing lexical capture changed source bytes')
-        run('key', 'ctrl+comma'); time.sleep(3); shot('16-settings-dark-wide')
+        run('key', 'F1'); time.sleep(1.5)
+        run('type', '--clearmodifiers', '--delay', '40', 'Open Full Settings Tab'); time.sleep(1)
+        run('key', 'Return'); time.sleep(3); shot('16-settings-dark-wide')
         run('type', '--clearmodifiers', 'zz_no_setting_677')
         shot('16a-settings-no-results')
         run('key', 'ctrl+a'); run('type', '--clearmodifiers', 'font size')

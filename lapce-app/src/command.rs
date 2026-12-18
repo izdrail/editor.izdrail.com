@@ -269,6 +269,10 @@ pub enum LapceWorkbenchCommand {
     #[strum(message = "Open Settings")]
     OpenSettings,
 
+    #[strum(serialize = "open_full_settings_tab")]
+    #[strum(message = "Open Full Settings Tab")]
+    OpenFullSettingsTab,
+
     #[strum(serialize = "open_ai_settings")]
     #[strum(message = "Agent: Open AI Settings")]
     OpenAiSettings,
