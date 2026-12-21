@@ -104,7 +104,7 @@ use crate::{
     settings::{settings_view, theme_color_settings_view},
     status::status,
     text_input::TextInputBuilder,
-    title::{title, window_controls_view},
+    title::{window_controls_view, workspace_chrome},
     tracing::*,
     window::{TabsInfo, WindowData, WindowInfo},
     window_tab::{Focus, WindowTabData},
@@ -2313,6 +2313,7 @@ fn agent_restore_handle(window_tab_data: Rc<WindowTabData>) -> impl View {
     .style(move |s| {
         let config = config.get();
         s.apply_if(shown_panel.is_container_shown(&PanelContainerPosition::Right, true), |s| s.hide())
+            .apply_if(config.ui.reference_workspace && config.ui.chat_on_left, |s| s.hide())
             .width(28.0)
             .height_pct(100.0)
             .flex_shrink(0.0)
@@ -2325,10 +2326,43 @@ fn agent_restore_handle(window_tab_data: Rc<WindowTabData>) -> impl View {
     .debug_name("Agent Restore Handle")
 }
 
+fn reference_activity_rail(window_tab_data: Rc<WindowTabData>) -> impl View {
+    let config = window_tab_data.common.config;
+    let activity = |kind: PanelKind, title: &'static str| {
+        let tab = window_tab_data.clone();
+        let visible = tab.panel.clone();
+        container(clickable_icon(
+            move || kind.svg_name(),
+            move || tab.toggle_panel_visual(kind),
+            || false, || false, move || title, config,
+        ).keyboard_navigable())
+        .style(move |s| {
+            let c = config.get();
+            s.size(34.0, 31.0).items_center().justify_center()
+                .apply_if(visible.is_panel_visible_tracked(kind), |s| s.background(c.color(LapceColor::PANEL_CURRENT_BACKGROUND)))
+        })
+    };
+    stack((
+        activity(PanelKind::FileExplorer, "Project files"),
+        activity(PanelKind::DocumentSymbol, "Document symbols"),
+        activity(PanelKind::SourceControl, "Source control"),
+        activity(PanelKind::Debug, "Run and debug"),
+        activity(PanelKind::Plugin, "Plugins"),
+        activity(PanelKind::Chat, "AI Chat"),
+    )).style(move |s| {
+        let c = config.get();
+        s.width(36.0).height_full().flex_col().flex_shrink(0.0).items_center()
+            .border_right(1.0).border_color(c.color(LapceColor::LAPCE_BORDER))
+            .background(c.color(LapceColor::PANEL_BACKGROUND))
+            .apply_if(!c.ui.reference_workspace, |s| s.hide())
+    })
+}
+
 fn workbench(window_tab_data: Rc<WindowTabData>) -> impl View {
     let workbench_size = window_tab_data.common.workbench_size;
     let main_split_width = window_tab_data.main_split.width;
     stack((
+        reference_activity_rail(window_tab_data.clone()),
         panel_container_view(window_tab_data.clone(), PanelContainerPosition::Left),
         {
             let window_tab_data = window_tab_data.clone();
@@ -3689,7 +3723,7 @@ fn window_tab(window_tab_data: Rc<WindowTabData>) -> impl View {
 
     let view = stack((
         stack((
-            title(window_tab_data.clone()),
+            workspace_chrome(window_tab_data.clone()),
             workbench(window_tab_data.clone()),
             status(
                 window_tab_data.clone(),

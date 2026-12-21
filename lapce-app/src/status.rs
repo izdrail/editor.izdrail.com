@@ -119,6 +119,7 @@ pub fn status(
     let mode = create_memo(move |_| window_tab_data.mode());
 
     stack((
+        crate::title::reference_panel_tabs(wrap_tab.clone()),
         stack((
             label(move || match mode.get() {
                 Mode::Normal => "Normal".to_string(),
@@ -594,6 +595,7 @@ pub fn status(
         s.border_top(1.0)
             .border_color(config.color(LapceColor::LAPCE_BORDER))
             .background(config.color(LapceColor::STATUS_BACKGROUND))
+            .apply_if(!config.ui.show_status_bar, |s| s.hide())
             .flex_basis(config.ui.status_height() as f32)
             .flex_grow(0.0f32)
             .flex_shrink(0.0f32)

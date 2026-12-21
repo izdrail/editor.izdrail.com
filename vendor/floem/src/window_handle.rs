@@ -1404,6 +1404,7 @@ fn context_menu_view(
                 .map(|(menu, _, _): &(Menu, Point, bool)| format_menu(menu))
         })
     });
+    let compact = cx.create_memo(move |_| context_menu.with(|m| m.as_ref().is_some_and(|(menu, _, _)| menu.compact)));
     let context_menu_size = cx.create_rw_signal(Size::ZERO);
     let selected_path = cx.create_rw_signal(Vec::<usize>::new());
     create_effect(move |_| {
@@ -1432,6 +1433,7 @@ fn context_menu_view(
         on_child_submenu_for_parent: RwSignal<bool>,
         selected_path: RwSignal<Vec<usize>>,
         path: Vec<usize>,
+        compact: floem_reactive::Memo<bool>,
     ) -> impl IntoView {
         match menu {
             MenuDisplay::Item {
@@ -1497,18 +1499,18 @@ fn context_menu_view(
                         .disabled(move || !enabled)
                         .style(move |s| {
                             s.apply_if(selected_path.get() == highlight_path, |s| s
-                                .border_radius(10.0).background(Color::from_rgb8(65, 65, 65)))
+                                .border_radius(if compact.get() { 2.0 } else { 10.0 }).background(Color::from_rgb8(65, 65, 65)))
                                 .width(100.pct())
                                 .min_width(100.pct())
-                                .padding_horiz(20.0)
+                                .padding_horiz(if compact.get() { 9.0 } else { 20.0 })
                                 .justify_between()
                                 .items_center()
-                                .hover(|s| {
-                                    s.border_radius(10.0)
+                                .hover(move |s| {
+                                    s.border_radius(if compact.get() { 2.0 } else { 10.0 })
                                         .background(Color::from_rgb8(65, 65, 65))
                                 })
-                                .active(|s| {
-                                    s.border_radius(10.0)
+                                .active(move |s| {
+                                    s.border_radius(if compact.get() { 2.0 } else { 10.0 })
                                         .background(Color::from_rgb8(92, 92, 92))
                                 })
                                 .disabled(|s| s.color(Color::from_rgb8(92, 92, 92)))
@@ -1519,7 +1521,7 @@ fn context_menu_view(
                             move |(index, menu)| {
                                 let mut path = child_path.clone();
                                 path.push(index);
-                                view_fn(menu, context_menu, on_child_submenu, selected_path, path)
+                                view_fn(menu, context_menu, on_child_submenu, selected_path, path, compact)
                             },
                         )
                         .on_event_stop(EventListener::PointerEnter, move |_| {
@@ -1540,7 +1542,7 @@ fn context_menu_view(
                                 .margin_top(-5.0)
                                 .margin_left(menu_width.get() as f32)
                                 .flex_col()
-                                .border_radius(10.0)
+                                .border_radius(if compact.get() { 2.0 } else { 10.0 })
                                 .background(Color::from_rgb8(44, 44, 44))
                                 .padding(5.0)
                                 .cursor(CursorStyle::Default)
@@ -1561,13 +1563,13 @@ fn context_menu_view(
                 .into_any()
             }
 
-            MenuDisplay::Separator(_) => container(empty().style(|s| {
+            MenuDisplay::Separator(_) => container(empty().style(move |s| {
                 s.width(100.pct())
                     .height(1.0)
-                    .margin_vert(5.0)
+                    .margin_vert(if compact.get() { 3.0 } else { 5.0 })
                     .background(Color::from_rgb8(92, 92, 92))
             }))
-            .style(|s| s.min_width(100.pct()).padding_horiz(20.0))
+            .style(move |s| s.min_width(100.pct()).padding_horiz(if compact.get() { 9.0 } else { 20.0 }))
             .into_any(),
         }
     }
@@ -1576,7 +1578,7 @@ fn context_menu_view(
     let view = dyn_stack(
         move || context_menu_items.get().unwrap_or_default().into_iter().enumerate().collect::<Vec<_>>(),
         move |(index, menu)| (*index, menu.clone()),
-        move |(index, menu)| view_fn(menu, context_menu, on_child_submenu, selected_path, vec![index]),
+        move |(index, menu)| view_fn(menu, context_menu, on_child_submenu, selected_path, vec![index], compact),
     )
     .on_resize(move |rect| {
         context_menu_size.set(rect.size());
@@ -1656,11 +1658,11 @@ fn context_menu_view(
         s.absolute()
             .min_width(200.0)
             .flex_col()
-            .border_radius(10.0)
+            .border_radius(if compact.get() { 2.0 } else { 10.0 })
             .background(Color::from_rgb8(44, 44, 44))
             .color(Color::from_rgb8(201, 201, 201))
             .z_index(999)
-            .line_height(2.0)
+            .line_height(if compact.get() { 1.6 } else { 2.0 })
             .padding(5.0)
             .margin_left(pos.x as f32)
             .margin_top(pos.y as f32)

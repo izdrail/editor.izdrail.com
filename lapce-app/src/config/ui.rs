@@ -62,6 +62,22 @@ pub struct UIConfig {
 
     #[field_names(desc = "Display the Open Editors section in the explorer")]
     pub open_editors_visible: bool,
+
+    #[field_names(desc = "Show the compact workspace menu bar")]
+    pub show_menu_bar: bool,
+
+    #[field_names(desc = "Show the workspace file and editing toolbar")]
+    pub show_toolbar: bool,
+
+    #[field_names(desc = "Show the workspace status bar")]
+    pub show_status_bar: bool,
+
+    #[field_names(desc = "Dock chat below the file tree in new workspaces (restart to change the default)")]
+    pub chat_on_left: bool,
+
+    #[serde(default)]
+    #[field_names(desc = "Use the compact project rail and bottom Diagnostics workspace layout (restart for new defaults)")]
+    pub reference_workspace: bool,
 }
 
 #[derive(

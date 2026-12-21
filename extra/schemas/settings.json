@@ -329,6 +329,21 @@
                 "status-height": {
                     "type": "integer"
                 },
+                "show-menu-bar": {
+                    "type": "boolean"
+                },
+                "show-toolbar": {
+                    "type": "boolean"
+                },
+                "show-status-bar": {
+                    "type": "boolean"
+                },
+                "reference-workspace": {
+                    "type": "boolean"
+                },
+                "chat-on-left": {
+                    "type": "boolean"
+                },
                 "tab-min-width": {
                     "type": "integer"
                 },
