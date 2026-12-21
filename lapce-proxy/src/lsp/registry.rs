@@ -127,6 +127,19 @@ impl Default for Registry {
                 },
             );
         }
+        // Experimental native TypeScript provider. Explicitly enabling it
+        // selects TSZ for TS/TSX without affecting the stock JS/JSX routes.
+        // This is a direct command: nothing is downloaded or bundled.
+        servers.insert(
+            "tsz".into(),
+            Server {
+                languages: vec!["typescript".into(), "typescriptreact".into()],
+                command: "tsz-lsp".into(),
+                enabled: false,
+                priority: 10,
+                ..Server::default()
+            },
+        );
         // Official Laravel language server. Both PHP servers are opt-in.
         // Choose and enable a server in
         // language-servers.toml (docs/language-servers.md). Self-contained
@@ -550,9 +563,10 @@ impl Registry {
             }
         }
     }
-    /// First enabled server claiming the language, alphabetically. Servers
-    /// with `requires-laravel` are skipped outside a detected Laravel project
-    /// so the next enabled entry (for example phpactor) serves the file.
+    /// Highest-priority enabled server claiming the language, with ties
+    /// broken alphabetically. Servers with `requires-laravel` are skipped
+    /// outside a detected Laravel project so the next enabled entry can serve
+    /// the file.
     pub fn server(
         &self,
         language: &str,
@@ -993,6 +1007,66 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tsz_is_off_by_default_and_opt_in_routes_only_typescript() {
+        let mut registry = Registry::default();
+        let tsz = &registry.servers["tsz"];
+        assert!(!tsz.enabled);
+        assert_eq!(tsz.command, "tsz-lsp");
+        assert!(tsz.args.is_empty());
+        assert!(tsz.packages.is_empty());
+
+        for language in [
+            "typescript",
+            "typescriptreact",
+            "javascript",
+            "javascriptreact",
+        ] {
+            assert_eq!(registry.server(language, false).unwrap().0, "typescript");
+        }
+        registry.servers.get_mut("tsz").unwrap().enabled = true;
+        for language in ["typescript", "typescriptreact"] {
+            assert_eq!(registry.server(language, false).unwrap().0, "tsz");
+        }
+        for language in ["javascript", "javascriptreact"] {
+            assert_eq!(registry.server(language, false).unwrap().0, "typescript");
+        }
+        assert_eq!(registry.server("php", false).unwrap().0, "phpantom");
+        registry.servers.get_mut("tsz").unwrap().enabled = false;
+        assert_eq!(
+            registry.server("typescript", false).unwrap().0,
+            "typescript"
+        );
+    }
+
+    #[test]
+    fn tsz_opt_in_does_not_change_existing_registry_choices() {
+        let legacy = r#"
+[servers.custom-typescript]
+languages = ["typescript"]
+command = "/my/typescript-server"
+priority = 20
+"#;
+        let registry: Registry = toml::from_str(legacy).unwrap();
+        assert!(!registry.servers.contains_key("tsz"));
+        assert_eq!(
+            registry.server("typescript", false).unwrap().0,
+            "custom-typescript"
+        );
+
+        let opted_in: Registry = toml::from_str(&format!(
+            "{legacy}\n[servers.tsz]\nlanguages = [\"typescript\", \"typescriptreact\"]\ncommand = \"/my/tsz-lsp\"\nenabled = true\npriority = 10\n"
+        )).unwrap();
+        assert_eq!(
+            opted_in.server("typescript", false).unwrap().0,
+            "custom-typescript"
+        );
+        let (name, server) = opted_in.server("typescriptreact", false).unwrap();
+        assert_eq!(name, "tsz");
+        assert_eq!(server.command, "/my/tsz-lsp");
+        assert!(server.args.is_empty() && server.packages.is_empty());
+    }
+
     #[test]
     fn php_server_presets_are_opt_in_and_do_not_install_intelephense() {
         let registry = Registry::default();
