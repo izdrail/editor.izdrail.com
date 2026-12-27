@@ -298,6 +298,10 @@ impl EditorConfig {
         self.font_size.clamp(6, 32)
     }
 
+    pub(crate) fn configured_line_height(&self) -> f64 {
+        self.line_height
+    }
+
     pub fn line_height(&self) -> usize {
         let line_height = if self.line_height < SCALE_OR_SIZE_LIMIT {
             self.line_height * self.font_size as f64

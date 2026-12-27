@@ -273,7 +273,13 @@ impl WindowHandle {
         };
 
         if event.needs_focus() {
-            let mut processed = false;
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            let popup_open = self.context_menu.with_untracked(|menu| menu.is_some());
+            #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+            let popup_open = false;
+            let mut processed = !popup_open && matches!(&event, Event::KeyDown(_))
+                && self.main_view.apply_event(&EventListener::KeyDownCapture, &event)
+                    .is_some_and(|prop| prop.is_processed());
 
             if !processed {
                 if let Some(id) = cx.app_state.focus {

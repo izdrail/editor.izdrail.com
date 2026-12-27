@@ -1130,6 +1130,34 @@ impl LapceConfig {
 
     /// Update the config file with the given edit.  
     /// This should be called whenever the configuration is changed, so that it is persisted.
+    /// Commit the dialog's staged fields together. Keep unrelated values and
+    /// refuse to overwrite an invalid or unreadable settings file.
+    pub(crate) fn apply_dialog_values(
+        changes: impl IntoIterator<Item = ((&'static str, &'static str), toml_edit::Value)>,
+    ) -> Result<(), String> {
+        use std::io::Write;
+        let path = Self::settings_file().ok_or("Settings path unavailable.")?;
+        if std::fs::symlink_metadata(&path).map_err(|_| "Could not read Settings metadata.")?.is_symlink() {
+            return Err("Edit linked Settings through All Settings.".into());
+        }
+        let mut document = Self::get_file_table().ok_or("Could not read a valid Settings file.")?;
+        for ((section, key), value) in changes {
+            let table = document.as_table_mut();
+            if !table.contains_key(section) {
+                table.insert(section, toml_edit::Item::Table(toml_edit::Table::default()));
+            }
+            let table = table.get_mut(section).and_then(toml_edit::Item::as_table_mut)
+                .ok_or("A Settings section is not a table.")?;
+            table.insert(key, toml_edit::Item::Value(value));
+        }
+        let dir = path.parent().ok_or("Settings folder unavailable.")?;
+        let mut staged = tempfile::NamedTempFile::new_in(dir).map_err(|_| "Could not stage Settings changes.")?;
+        staged.write_all(document.to_string().as_bytes()).map_err(|_| "Could not write Settings changes.")?;
+        staged.as_file().sync_all().map_err(|_| "Could not flush Settings changes.")?;
+        staged.persist(&path).map_err(|_| "Could not replace the Settings file.")?;
+        Ok(())
+    }
+
     pub fn update_file(
         parent: &str,
         key: &str,

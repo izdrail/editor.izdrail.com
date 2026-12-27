@@ -277,6 +277,25 @@ impl KeyPressData {
         Some(keypress)
     }
 
+    /// Whether a modified single keystroke uniquely maps to this global command.
+    /// Contextual bindings and chord prefixes stay in normal key dispatch.
+    pub fn matches_global_shortcut<'a>(
+        &self, event: impl Into<EventRef<'a>>, command: &str,
+    ) -> bool {
+        let Some(key) = Self::keypress(event).and_then(|key| key.keymap_press()) else {
+            return false;
+        };
+        if !key.mods.intersects(Modifiers::CONTROL | Modifiers::ALT | Modifiers::META) {
+            return false;
+        }
+        self.keymaps.get(std::slice::from_ref(&key)).is_some_and(|maps| {
+            !maps.is_empty() && maps.iter().all(|map| {
+                map.key.as_slice() == std::slice::from_ref(&key)
+                    && map.modes.is_empty() && map.when.is_none() && map.command == command
+            })
+        })
+    }
+
     pub fn key_down<'a, T: KeyPressFocus + ?Sized>(
         &self,
         event: impl Into<EventRef<'a>>,

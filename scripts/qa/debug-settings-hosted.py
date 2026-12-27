@@ -80,7 +80,7 @@ def search_settings(term):
         if matches:
             row = matches[0]
             key('mousemove', str(int(row['left'])+5), str(int(row['top'])+5), 'click', '1')
-    # Fresh Open Settings already focuses search when placeholder is absent.
+    # The full Settings tab already focuses search when placeholder is absent.
     key('key', 'ctrl+a')
     key('type', '--clearmodifiers', term)
     time.sleep(1)
@@ -100,7 +100,7 @@ def open_settings():
     for attempt in range(2):
         key('key', 'F1')
         time.sleep(1.5)
-        key('type', '--clearmodifiers', '--delay', '40', 'Open Settings')
+        key('type', '--clearmodifiers', '--delay', '40', 'Open Full Settings Tab')
         time.sleep(1)
         key('key', 'Return')
         time.sleep(3)
